@@ -333,6 +333,7 @@ window.MP = (function(){
     if(s.pau&&!M.wasPau) toast('Хост на паузе');
     M.wasPau=!!s.pau;
     S.phase=s.ph; S.day=s.day; S.dayTimer=s.tm;
+    envTarget=S.phase==='night'?'night':'day';
     S.night.timer=s.nt; S.night.wave=s.nw; S.night.total=s.ntot; S.night.stolen=s.stol;
     S.noise=s.noise; S.forecastWaves=s.fw;
     S.stash.scrap=s.stash.s; S.stash.artifacts=s.stash.a;
