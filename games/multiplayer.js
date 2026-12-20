@@ -81,6 +81,8 @@ window.MP = (function(){
       lastHurt:-99, inp:{k:0,y:Math.PI,p:0,f:0},
       avatar:makeAvatar(0x3a6a9a,'НАПАРНИК')
     };
+    // Партнёр подключился — снимаем паузу хоста, даже если он ждал в меню с ссылкой.
+    if(S.paused){ S.paused=false; S.firing=false; hideScreens(); }
     toast('Напарник подключился к Рубежу!','good');
     coopLine('КООП: напарник в игре');
     coopStatus('Напарник в игре. Общий лагерь, склад и оборона.');
@@ -206,7 +208,7 @@ window.MP = (function(){
   // ---------- snapshots ----------
   function playerSnap(pos,yaw,pitch,hp,dead,ammo,reserve,rel,carried,fol,rt){
     return {x:+pos.x.toFixed(2),y:+pos.y.toFixed(2),z:+pos.z.toFixed(2),
-      y:+yaw.toFixed(3),p:+pitch.toFixed(3),hp:Math.ceil(hp),d:dead?1:0,
+      yaw:+yaw.toFixed(3),p:+pitch.toFixed(3),hp:Math.ceil(hp),d:dead?1:0,
       am:ammo,rs:reserve,rl:rel?1:0,cs:carried.scrap,ca:carried.artifacts,fl:fol,rt:+(rt||0).toFixed(1)};
   }
   M.hostTick=(dt)=>{
@@ -349,7 +351,7 @@ window.MP = (function(){
     }
     // host avatar
     const h=s.pl[0];
-    if(h&&M.hostAvatar){ M.hostAvatar.position.set(h.x,h.y,h.z); M.hostAvatar.rotation.y=h.y; M.hostAvatar.visible=!h.d; }
+    if(h&&M.hostAvatar){ M.hostAvatar.position.set(h.x,h.y,h.z); M.hostAvatar.rotation.y=h.yaw; M.hostAvatar.visible=!h.d; }
     // walls / gate / pads
     s.wa.forEach((w,i)=>{
       const wall=walls[i]; if(!wall) return;

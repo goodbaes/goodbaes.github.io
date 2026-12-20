@@ -827,7 +827,13 @@ function requestLock(){
     if(p&&p.catch) p.catch(()=>{ S.fallbackLook=true; });
   }catch(e){ S.fallbackLook=true; }
 }
-function pauseGame(){ if(S.modal) return; S.paused=true; S.firing=false; showScreen('pause'); }
+function pauseGame(){
+  if(S.modal) return;
+  // В активном коопе нельзя ставить игру на паузу только у себя: хост перестанет
+  // обрабатывать ввод напарника, а клиент — получать обновления мира.
+  if(window.MP&&((MP.hostActive&&MP.P2)||MP.clientActive)) return;
+  S.paused=true; S.firing=false; showScreen('pause');
+}
 function resumeGame(){ S.paused=false; hideScreens(); requestLock(); }
 
 // ---------- ECONOMY / INTERACT ----------
