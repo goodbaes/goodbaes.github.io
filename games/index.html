@@ -748,7 +748,7 @@ function banner(main,sub){
   clearTimeout(bannerT); bannerT=setTimeout(()=>bannerEl.style.opacity='0',3200);
 }
 function showScreen(id){
-  ['start','pause','modal-death','modal-dawn','modal-win'].forEach(s=>$(s).style.display=(s===id?'flex':'none'));
+  ['start','join','pause','modal-death','modal-dawn','modal-win'].forEach(s=>$(s).style.display=(s===id?'flex':'none'));
   S.modal = id!==null;
   if(id){ try{ document.exitPointerLock(); }catch(e){} }
 }
@@ -806,18 +806,20 @@ addEventListener('mousemove',e=>{
   }
 });
 addEventListener('mousedown',e=>{
-  if(e.button===0&&S.running&&!S.modal&&!S.paused&&!S.dead) S.firing=true;
-  if(S.running&&!S.modal&&!S.paused&&!S.locked&&!S.fallbackLook) requestLock();
+  if(e.button!==0||!S.running||S.modal||S.paused||S.dead) return;
+  if(!S.locked&&!S.fallbackLook){ requestLock(); return; }
+  S.firing=true;
 });
 addEventListener('mouseup',e=>{ if(e.button===0) S.firing=false; });
 addEventListener('contextmenu',e=>e.preventDefault());
 document.addEventListener('pointerlockchange',()=>{
   S.locked = document.pointerLockElement===canvas;
+  if(S.locked) S.fallbackLook=false;
   if(!S.locked && S.running && !S.modal && !S.fallbackLook) pauseGame();
 });
 document.addEventListener('pointerlockerror',()=>{
+  if(!S.fallbackLook) toast('Захват мыши недоступен — обзор курсором к краям экрана / стрелками','bad');
   S.fallbackLook=true;
-  toast('Захват мыши недоступен — обзор курсором к краям экрана / стрелками','bad');
 });
 function requestLock(){
   try{

@@ -325,7 +325,7 @@ window.MP = (function(){
       hideScreens(); $('hud').style.display='block';
       coopLine('КООП: ты клиент · мир ведёт хост');
       toast('Ты в коопе! Общий лагерь и оборона','good');
-      requestLock();
+      toast('Кликни по экрану, чтобы захватить мышь');
       M.hostAvatar=makeAvatar(0xb06a2a,'ХОСТ');
     }
     if(s.pau&&!M.wasPau) toast('Хост на паузе');
