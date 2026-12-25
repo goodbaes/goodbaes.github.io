@@ -123,6 +123,15 @@ let coopLastHostMsg = 0;
 let coopLastSnapSeq = -1;
 let coopLastWaveIndex = 0;
 let coopInputAcc = 0;
+// Снапшоты приходят ~12 Гц. Клиент рисует их чуть в прошлом (100 мс) и
+// интерполирует позиции между двумя последними снимками по времени их
+// получения (performance.now, а не игровым часам) — тогда шаг не зависит от
+// того, сколько fixed-шагов симуляции успел сделать клиент за кадр.
+const COOP_INTERP_DELAY_MS = 100;
+let coopSnapPrev = null;
+let coopSnapLatest = null;
+let coopRenderX = 0;
+let coopRenderZ = 0;
 let coopNotice = '';
 let coopTimersStarted = false;
 
@@ -841,7 +850,8 @@ function coopSimTick(dt) {
   }
 }
 
-function syncClientWolves(rows) {
+function syncClientWolves(rows, prevRows) {
+  const prevMap = new Map((prevRows || []).map((r) => [r[0], r]));
   const seen = new Set();
   for (const r of rows) {
     const [id, strong, x, y, z, rx, ry, rz, op, hp, mh, st, dieT, fl, lu, tt, sp, bp, br, hr, sf, vx, vz, bt] = r;
@@ -868,6 +878,8 @@ function syncClientWolves(rows) {
     w.trotT = tt;
     w.biteTimer = bt;
     w.vel.set(vx, 0, vz);
+    w.netPrev = prevMap.get(id) || null;
+    w.netNext = r;
     w.mesh.position.set(x, y, z);
     w.mesh.rotation.set(rx, ry, rz);
     w.material.opacity = op;
@@ -964,6 +976,14 @@ function applyCoopSnapshot(s) {
   coopLastSnapSeq = s.seq;
   coopLastHostMsg = performance.now();
   const prevMode = state.mode;
+  const recvNow = performance.now();
+  const prevSnap = coopSnapLatest;
+  coopSnapPrev = prevSnap || s;
+  coopSnapLatest = s;
+  s.recvTime = recvNow;
+  // Новый забег хоста (мировое время ушло назад): не интерполируем через
+  // границу двух разных забегов, начинаем буфер заново.
+  if (prevSnap && s.flow[1] < prevSnap.flow[1] - 0.5) coopSnapPrev = s;
 
   state.mode = s.mode;
   flow.phase = s.flow[0];
@@ -1018,7 +1038,7 @@ function applyCoopSnapshot(s) {
   state.shoroInRange = isShoroInRangeAt(heroPos());
   state.shoroInRange = state.shoroInRange && shoro.state === 'active';
 
-  syncClientWolves(s.w);
+  syncClientWolves(s.w, coopSnapPrev ? coopSnapPrev.w : null);
   orbs.time = s.o[0];
   orbs.list = s.o[1].map((o) => ({
     x: o[0], z: o[1], value: o[2], kind: o[3] ? 'kurut' : 'borsok',
@@ -1036,6 +1056,38 @@ function applyCoopSnapshot(s) {
   applyCoopMode(prevMode, s);
 }
 
+function lerpNum(a, b, t) { return a + (b - a) * t; }
+
+// Позиции героев и волков между двумя последними снапшотами. Вызывается
+// каждый кадр из updateClientFrame; камера и модели получают плавные 60 fps
+// вместо ступенек 12 Гц. Сами данные мира (опыт, здоровье, волны) уже взяты
+// из последнего снапшота — интерполируется только отрисовка.
+function applyClientInterpolation(w) {
+  const a = coopSnapPrev;
+  const b = coopSnapLatest;
+  if (!a || !b) return;
+  for (const rowB of b.h) {
+    const rowA = a.h.find((r) => r[0] === rowB[0]) || rowB;
+    const x = lerpNum(rowA[1], rowB[1], w);
+    const z = lerpNum(rowA[2], rowB[2], w);
+    const y = heightAt(x, z);
+    if (rowB[0] === localSlot) {
+      hero.root.position.set(x, y, z);
+    } else {
+      const actor = remoteActors.get(rowB[0]);
+      if (actor) actor.api.root.position.set(x, y, z);
+    }
+  }
+  for (const wolf of clientWolfMap.values()) {
+    const rb = wolf.netNext;
+    if (!rb) continue;
+    const ra = wolf.netPrev || rb;
+    wolf.mesh.position.set(lerpNum(ra[2], rb[2], w), lerpNum(ra[3], rb[3], w), lerpNum(ra[4], rb[4], w));
+    wolf.mesh.rotation.set(lerpNum(ra[5], rb[5], w), lerpNum(ra[6], rb[6], w), lerpNum(ra[7], rb[7], w));
+    wolf.material.opacity = lerpNum(ra[8], rb[8], w);
+  }
+}
+
 function updateClientFrame(dt) {
   // Вектор движения — хосту 20 раз в секунду. Стрельба и прокачка остаются у хоста.
   coopInputAcc += dt;
@@ -1046,6 +1098,28 @@ function updateClientFrame(dt) {
   }
   // Стрелы — только визуал: коллизии считает хост, здесь пустой список волков.
   arrows.update(dt, [], heightAt);
+  if (coopSnapPrev && coopSnapLatest) {
+    const tPrev = coopSnapPrev.recvTime || 0;
+    const tLatest = coopSnapLatest.recvTime || 0;
+    const renderAt = performance.now() - COOP_INTERP_DELAY_MS;
+    let w = tLatest > tPrev ? (renderAt - tPrev) / (tLatest - tPrev) : 1;
+    w = Math.max(0, Math.min(1, w));
+    applyClientInterpolation(w);
+    // Анимации (шаг, лук, лицо) обновляем на каждом кадре по последнему снапшоту.
+    for (const row of coopSnapLatest.h) {
+      const slot = row[0];
+      const api = slot === localSlot ? hero : (remoteActors.get(slot) || {}).api;
+      if (!api) continue;
+      api.setAim(row[3]);
+      api.update(dt, !!row[4], row[5]);
+      if (slot !== localSlot) {
+        const actor = remoteActors.get(slot);
+        if (actor) { actor.moving = !!row[4]; actor.moveAngle = row[5]; }
+      }
+    }
+    coopRenderX = hero.root.position.x;
+    coopRenderZ = hero.root.position.z;
+  }
   syncHud();
 
   // Камера клиента следует за его собственной копией Жолчу.
@@ -1141,6 +1215,7 @@ function becomeLocalAfterHostLost() {
   // продолжается в updatePlaying уже без хоста.
   // Личный счётчик «кто собрал» переносим из старого слота в локальный слот 0:
   // после отделения бывший клиент — уже самостоятельный хост.
+  if (coopSnapPrev && coopSnapLatest) applyClientInterpolation(1);
   if (localSlot > 0) {
     const mine = state.collected[localSlot] || 0;
     state.collected = [mine, 0, 0];
@@ -1162,6 +1237,10 @@ function becomeLocalAfterHostLost() {
   input.reset();
   coopNotice = 'Хост отключился — продолжаешь один';
   coopLastSnapSeq = -1;
+    coopSnapPrev = null;
+    coopSnapLatest = null;
+    coopRenderX = 0;
+    coopRenderZ = 0;
   ui.showBanner(coopNotice, 2400);
   syncHud();
   updateCoopUI();
@@ -1175,6 +1254,10 @@ function onCoopEvent(ev) {
         coopLastHostMsg = performance.now();
         coopLastSnapSeq = -1;
         coopLastWaveIndex = 0;
+    coopSnapPrev = null;
+    coopSnapLatest = null;
+    coopRenderX = 0;
+    coopRenderZ = 0;
         coopNotice = '';
       } else if (ev.role === 'host') {
         localSlot = 0;
@@ -1245,6 +1328,8 @@ function startCoop() {
   localSlot = 0;
   coopLastSnapSeq = -1;
   coopLastWaveIndex = 0;
+  coopSnapPrev = null;
+  coopSnapLatest = null;
   startCoopTimers();
   coop.start();
   updateCoopUI();
@@ -1301,6 +1386,8 @@ window.__NOOMAT__ = {
     collected: state.collected.slice(),
     coopSnapSeq,
     coopSnapBytes,
+    renderHeroX: +coopRenderX.toFixed(3),
+    renderHeroZ: +coopRenderZ.toFixed(3),
   }),
   start: () => start(),
   startCoop: () => startCoop(),
