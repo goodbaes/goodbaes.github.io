@@ -1,0 +1,150 @@
+import * as THREE from '../vendor/three.module.js';
+
+// «Мурас»-опыт — два вида еды:
+//   • борсок (borsok_lowpoly.glb) — падает с обычных волков, ценность 1 XP;
+//   • курут (белые шарики, js/kurut.js) — падает только с сильных волков,
+//     ценность 3 XP (см. RULES.kurutXp).
+// Каждый вид рисует свой InstancedMesh (складывать разные геометрии в один
+// нельзя), но логика притяжения/сбора общая. В радиусе притяжения пикап летит
+// к Жолчу и собирается сам.
+
+const MAX_ORBS = 180;
+const dummy = new THREE.Object3D();
+
+export class XpOrbs {
+  constructor(scene, borsokGeometry = null, kurutGeometry = null) {
+    this.list = [];
+    this.time = 0;
+    this.isBorsok = !!borsokGeometry;
+    this.hasKurut = !!kurutGeometry;
+
+    const borsokGeo = borsokGeometry || new THREE.OctahedronGeometry(0.24, 0);
+    const borsokMat = borsokGeometry
+      ? new THREE.MeshStandardMaterial({
+          vertexColors: true, roughness: 0.68, metalness: 0,
+          flatShading: true, emissive: 0x5c2b00, emissiveIntensity: 0.32,
+        })
+      : new THREE.MeshBasicMaterial({ color: 0xffd166 });
+    this.borsokMesh = new THREE.InstancedMesh(borsokGeo, borsokMat, MAX_ORBS);
+    this.borsokMesh.name = 'MurasBorsoks';
+    this.borsokMesh.count = 0;
+    this.borsokMesh.frustumCulled = false;
+    scene.add(this.borsokMesh);
+    this.mesh = this.borsokMesh; // прежнее имя для тестов/отладки
+
+    if (kurutGeometry) {
+      const kurutMat = new THREE.MeshStandardMaterial({
+        vertexColors: true, roughness: 0.84, metalness: 0,
+        flatShading: true, emissive: 0x4a3b22, emissiveIntensity: 0.14,
+      });
+      this.kurutMesh = new THREE.InstancedMesh(kurutGeometry, kurutMat, MAX_ORBS);
+      this.kurutMesh.name = 'MurasKuruts';
+      this.kurutMesh.count = 0;
+      this.kurutMesh.frustumCulled = false;
+      scene.add(this.kurutMesh);
+    } else {
+      this.kurutMesh = null;
+    }
+  }
+
+  get count() {
+    return this.list.length;
+  }
+
+  get kurutCount() {
+    let n = 0;
+    for (const o of this.list) if (o.kind === 'kurut') n += 1;
+    return n;
+  }
+
+  // kind: 'borsok' (по умолчанию) | 'kurut'.
+  spawn(x, z, value = 1, kind = 'borsok') {
+    if (this.list.length >= MAX_ORBS) return false;
+    if (kind === 'kurut' && !this.kurutMesh) kind = 'borsok';
+    this.list.push({
+      x, z, value, kind, pull: false, age: 0, speed: 0,
+      seed: Math.random() * Math.PI * 2,
+    });
+    return true;
+  }
+
+  // Курут с сильного волка: та же физика притяжения, но больше опыта.
+  spawnKurut(x, z, value) {
+    return this.spawn(x, z, value, 'kurut');
+  }
+
+  clear() {
+    this.list.length = 0;
+    this.borsokMesh.count = 0;
+    this.borsokMesh.instanceMatrix.needsUpdate = true;
+    if (this.kurutMesh) {
+      this.kurutMesh.count = 0;
+      this.kurutMesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  update(dt, heroPos, heightAt, magnetRadius, onCollect) {
+    this.time += dt;
+    const list = this.list;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const o = list[i];
+      o.age += dt;
+      let dx = heroPos.x - o.x;
+      let dz = heroPos.z - o.z;
+      const d = Math.hypot(dx, dz);
+      if (o.pull || d <= magnetRadius) {
+        o.pull = true;
+        o.speed = Math.min(26, o.speed + 34 * dt);
+        const step = Math.min(d, Math.max(5, o.speed) * dt);
+        if (d > 0.0001) {
+          o.x += (dx / d) * step;
+          o.z += (dz / d) * step;
+        }
+        dx = heroPos.x - o.x;
+        dz = heroPos.z - o.z;
+        if (Math.hypot(dx, dz) <= 0.55) {
+          list.splice(i, 1);
+          onCollect(o.value);
+        }
+      }
+    }
+
+    let nb = 0;
+    let nk = 0;
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      const isKurut = o.kind === 'kurut' && !!this.kurutMesh;
+      const bob = Math.sin(this.time * 3 + o.seed) * (this.isBorsok ? 0.045 : 0.12);
+      const y = heightAt(o.x, o.z) + (this.isBorsok ? (isKurut ? 0.15 : 0.16) : 0.72) + bob;
+      dummy.position.set(o.x, y, o.z);
+      if (isKurut) {
+        // Белые шарики курута чуть медленнее вращаются и покачиваются.
+        dummy.rotation.set(Math.sin(this.time * 2.4 + o.seed) * 0.16, this.time * 1.35 + o.seed, 0);
+        dummy.scale.setScalar((o.pull ? 1.08 : 1.0) + Math.sin(this.time * 4 + o.seed) * 0.05);
+        dummy.updateMatrix();
+        this.kurutMesh.setMatrixAt(nk, dummy.matrix);
+        nk += 1;
+      } else if (this.isBorsok) {
+        // Борсок: лёгкое покачивание и вращение вокруг вертикали.
+        dummy.rotation.set(Math.sin(this.time * 2.1 + o.seed) * 0.14, this.time * 1.7 + o.seed, 0);
+        dummy.scale.setScalar((o.pull ? 1.1 : 1.0) + Math.sin(this.time * 4 + o.seed) * 0.05);
+        dummy.updateMatrix();
+        this.borsokMesh.setMatrixAt(nb, dummy.matrix);
+        nb += 1;
+      } else {
+        // Запасной октаэдр, если GLB борсока не загрузился.
+        dummy.rotation.set(0, this.time * 2 + o.seed, 0);
+        dummy.scale.setScalar((o.pull ? 1.1 : 0.92) + Math.sin(this.time * 4 + o.seed) * 0.08);
+        dummy.updateMatrix();
+        this.borsokMesh.setMatrixAt(nb, dummy.matrix);
+        nb += 1;
+      }
+    }
+    this.borsokMesh.count = nb;
+    this.borsokMesh.instanceMatrix.needsUpdate = true;
+    if (this.kurutMesh) {
+      this.kurutMesh.count = nk;
+      this.kurutMesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+}
