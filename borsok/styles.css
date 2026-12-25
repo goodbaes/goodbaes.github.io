@@ -581,3 +581,19 @@ body.touch #touch-controls:not(.hidden) { display: block; }
   .upgrade-desc { margin-top: 0; font-size: 12px; }
   .upgrade-rank { margin-top: 4px; }
 }
+
+/* Кооп-тест: кнопка/статус на титуле и строка ростера в HUD */
+.coop-btn { display: inline-block; }
+.coop-btn:disabled, .big-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.coop-status { min-height: 20px; margin-top: 8px; font-size: 13px; line-height: 1.35; color: var(--amber); opacity: 0.95; }
+.coop-roster {
+  position: fixed; left: 50%; top: calc(12px + var(--sat)); transform: translateX(-50%);
+  z-index: 12; pointer-events: none; white-space: nowrap;
+  padding: 7px 14px; border-radius: 999px;
+  background: rgba(15, 17, 32, 0.74); border: 1px solid rgba(232, 168, 76, 0.35);
+  color: var(--felt); font-size: 13px; letter-spacing: 0.02em;
+  backdrop-filter: blur(4px);
+}
+@media (max-width: 700px) {
+  .coop-roster { top: calc(66px + var(--sat)); font-size: 11px; padding: 5px 10px; }
+}

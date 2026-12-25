@@ -146,9 +146,11 @@ export class Wolf {
     return false;
   }
 
-  // Все волки всегда охотятся на Жолчу. Возвращает 'hero' в момент укуса.
+  // Волк охотится на ближайшего героя. В одиночной игре ctx.heroPos —
+  // единственная позиция; в кооп-тесте ctx.heroes — массив {x,z} всех тел.
+  // Возвращает 'hero' в момент укуса.
   update(dt, ctx) {
-    const { heroPos, heightAt, obstacles, wolves } = ctx;
+    const { heightAt, obstacles, wolves } = ctx;
     const p = this.mesh.position;
 
     if (this.state === 'dying') {
@@ -162,8 +164,19 @@ export class Wolf {
     }
     if (this.state === 'dead') return null;
 
-    const dx = heroPos.x - p.x;
-    const dz = heroPos.z - p.z;
+    let target = ctx.heroPos;
+    if (Array.isArray(ctx.heroes) && ctx.heroes.length) {
+      let best = Infinity;
+      for (const h of ctx.heroes) {
+        if (!h) continue;
+        const tx = h.x - p.x;
+        const tz = h.z - p.z;
+        const d2 = tx * tx + tz * tz;
+        if (d2 < best) { best = d2; target = h; }
+      }
+    }
+    const dx = target.x - p.x;
+    const dz = target.z - p.z;
     const dist = Math.hypot(dx, dz);
 
     this.biteTimer = Math.max(0, this.biteTimer - dt);

@@ -12,10 +12,15 @@ import { Input } from './js/input.js';
 import { UI } from './js/ui.js';
 import { Sfx } from './js/audio.js';
 import { AmbientMusic } from './js/music.js';
+import { CoopNet } from './js/coop-net.js';
 
 const params = new URLSearchParams(location.search);
 const AUTOSTART = params.get('autostart') === '1';
 const DEBUG = params.get('debug') === '1';
+const COOP_AUTO = params.get('coop') === '1';
+const COOP_ROOM = 'goodbaes-borsok-coop-v1' + (params.get('room')
+  ? '-' + params.get('room').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)
+  : '');
 
 const canvas = document.getElementById('game');
 const ui = new UI();
@@ -99,7 +104,116 @@ const state = {
   choices: [],
   target: null,
   shoroInRange: false,
+  // Кооп-тест: сколько мураса собрал каждый слот (0 — хост/локальный игрок).
+  collected: [0, 0, 0],
 };
+
+// ---------- КООП-ТЕСТ: общий забег на 3 тела ----------
+// Хост считает весь мир (волны, волков, стрелы, опыт, прокачку). Клиент
+// только шлёт вектор движения и рисует снапшоты. Если хост исчез, клиент
+// отделяется и продолжает уже как самостоятельный локальный хост.
+let coop = null;
+let localSlot = 0; // 0 — хост/соло; 1..2 — слот клиента, пока он смотрит мир хоста
+const remoteActors = new Map(); // slot -> { slot, api, input, fireTimer, target, moving, moveAngle }
+const clientWolfMap = new Map(); // host wolf id -> локальный Wolf-объект для отрисовки
+let coopSnapAcc = 0;
+let coopSnapSeq = 0;
+let coopSnapBytes = 0;
+let coopLastHostMsg = 0;
+let coopLastSnapSeq = -1;
+let coopLastWaveIndex = 0;
+let coopInputAcc = 0;
+let coopNotice = '';
+let coopTimersStarted = false;
+
+function isClientView() {
+  return !!(coop && coop.role === 'client');
+}
+
+function isNetHost() {
+  return !!(coop && coop.role === 'host');
+}
+
+function spawnPointForSlot(slot) {
+  if (slot === 0) return { x: 0, z: 7 };
+  // Две копии Жолчу появляются рядом с хостом, но не в одной точке.
+  const side = slot % 2 === 1 ? -1 : 1;
+  const row = Math.floor((slot - 1) / 2);
+  return { x: side * (1.7 + row * 1.1), z: 8.8 + row * 0.9 };
+}
+
+function resetRemoteActor(actor) {
+  const p = spawnPointForSlot(actor.slot);
+  actor.api.root.position.set(p.x, heightAt(p.x, p.z), p.z);
+  actor.api.root.rotation.set(0, 0, 0);
+  actor.api.setAim(Math.PI);
+  actor.input.x = 0;
+  actor.input.z = 0;
+  actor.fireTimer = 0.15;
+  actor.target = null;
+  actor.moving = false;
+  actor.moveAngle = 0;
+}
+
+function ensureRemoteActor(slot, fresh = false) {
+  let actor = remoteActors.get(slot);
+  if (!actor) {
+    const api = createHero();
+    scene.add(api.root);
+    actor = {
+      slot,
+      api,
+      input: { x: 0, z: 0 },
+      fireTimer: 0.15,
+      target: null,
+      moving: false,
+      moveAngle: 0,
+    };
+    remoteActors.set(slot, actor);
+    resetRemoteActor(actor);
+  } else if (fresh) {
+    resetRemoteActor(actor);
+  }
+  return actor;
+}
+
+function removeRemoteActor(slot) {
+  const actor = remoteActors.get(slot);
+  if (!actor) return;
+  scene.remove(actor.api.root);
+  remoteActors.delete(slot);
+}
+
+function clearRemoteActors() {
+  for (const slot of [...remoteActors.keys()]) removeRemoteActor(slot);
+}
+
+function isShoroInRangeAt(pos) {
+  if (shoro.state !== 'active') return false;
+  const dx = pos.x - shoroCenter.x;
+  const dz = pos.z - shoroCenter.z;
+  return dx * dx + dz * dz <= RULES.shoro.radius * RULES.shoro.radius;
+}
+
+// Локальный герой всегда представлен объектом `hero` (он же слот 0 у хоста).
+// Геттеры/сеттеры сохраняют старые поля state.fireTimer/state.target, чтобы
+// отладочный API и одиночная игра работали без изменений.
+const localActor = {
+  slot: 0,
+  local: true,
+  get api() { return hero; },
+  get input() { return input.moveVec(); },
+  get fireTimer() { return state.fireTimer; },
+  set fireTimer(v) { state.fireTimer = v; },
+  get target() { return state.target; },
+  set target(v) { state.target = v; },
+  moving: false,
+  moveAngle: Math.PI,
+};
+
+function actorList() {
+  return [localActor, ...remoteActors.values()];
+}
 
 const camOffset = new THREE.Vector3();
 function layoutCamera() {
@@ -323,8 +437,11 @@ function syncHud() {
   ui.setTimer(flow.timeLeft);
 }
 
-function collectMuras(value) {
+function collectMuras(value, slot) {
+  const owner = Number.isInteger(slot) ? slot : 0;
   state.muras += value;
+  if (!Array.isArray(state.collected)) state.collected = [0, 0, 0];
+  state.collected[owner] = (state.collected[owner] || 0) + value;
   const before = progress.level;
   progress.addXp(value);
   if (progress.level > before) sfx.levelUp();
@@ -339,6 +456,7 @@ function openLevelUp() {
 }
 
 function chooseUpgrade(id) {
+  if (isClientView()) return;
   if (state.mode !== 'levelup') return;
   const res = progress.choose(id);
   if (!res) return;
@@ -360,6 +478,7 @@ function chooseUpgrade(id) {
 }
 
 function start() {
+  if (isClientView()) return;
   for (const w of state.wolves) w.dispose(scene);
   state.wolves.length = 0;
   arrows.clear();
@@ -379,8 +498,10 @@ function start() {
   state.waveSpawned = 0;
   state.shots = 0;
   state.hits = 0;
+  state.collected = [0, 0, 0];
   hero.root.position.set(0, heightAt(0, 7), 7);
   hero.setAim(Math.PI);
+  for (const actor of remoteActors.values()) resetRemoteActor(actor);
   state.mode = 'playing';
   ui.showTitle(false);
   ui.hideEnd();
@@ -390,6 +511,7 @@ function start() {
   ui.setWave(1, RULES.waves.length);
   camera.position.copy(heroPos()).add(camOffset);
   for (const ev of flow.begin()) handleFlowEvent(ev);
+  coopSnapAcc = 999; // хост отправит снапшот нового забега сразу
   syncHud();
 }
 
@@ -424,6 +546,7 @@ function endGame(win) {
 }
 
 function togglePause() {
+  if (isClientView()) return;
   if (state.mode === 'playing') {
     state.mode = 'paused';
     ui.showPause(true);
@@ -439,6 +562,7 @@ const input = new Input({
   joyKnob: document.getElementById('joy-knob'),
   onPause: togglePause,
   onRestart: () => {
+    if (isClientView()) return;
     if (state.mode === 'victory' || state.mode === 'defeat' || state.mode === 'paused') start();
   },
   onGesture: ensureAudio,
@@ -449,10 +573,10 @@ const input = new Input({
 });
 
 ui.bind({
-  start: () => { ensureAudio(); start(); },
+  start: () => { ensureAudio(); if (isClientView()) return; start(); },
   pause: togglePause,
   resume: togglePause,
-  restart: () => { ensureAudio(); start(); },
+  restart: () => { ensureAudio(); if (isClientView()) return; start(); },
   music: () => {
     ensureAudio();
     ui.setMusicEnabled(music.toggle());
@@ -471,11 +595,12 @@ window.addEventListener('keydown', (e) => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && state.mode === 'playing') togglePause();
+  // В кооп-тесте хост не ставит общую игру на паузу при переключении вкладки;
+  // клиент вообще не управляет паузой. Фоновая вкладка просто не рисует кадры.
+  if (document.hidden && state.mode === 'playing' && !coop) togglePause();
 });
 
 function updatePlaying(dt) {
-  const hp = heroPos();
   const stats = progress.stats;
   state.invuln = Math.max(0, state.invuln - dt);
 
@@ -484,80 +609,107 @@ function updatePlaying(dt) {
     state.health = Math.min(stats.maxHealth, state.health + stats.regen * dt);
   }
 
-  // Движение Жолчу: WASD/стрелки или виртуальный стик.
-  const mv = input.moveVec();
-  const moving = Math.hypot(mv.x, mv.z) > 0.08;
-  if (moving) {
-    hp.x += mv.x * stats.speed * dt;
-    hp.z += mv.z * stats.speed * dt;
-    const dc = Math.hypot(hp.x, hp.z);
-    if (dc > RULES.arenaRadius - 2) {
-      hp.x *= (RULES.arenaRadius - 2) / dc;
-      hp.z *= (RULES.arenaRadius - 2) / dc;
-    }
-    for (const o of world.obstacles) {
-      const ox = hp.x - o.x;
-      const oz = hp.z - o.z;
-      const od = Math.hypot(ox, oz);
-      if (od < o.r && od > 0.001) {
-        hp.x = o.x + (ox / od) * o.r;
-        hp.z = o.z + (oz / od) * o.r;
-      }
-    }
-  }
-  hp.y = heightAt(hp.x, hp.z);
   updateShoro(dt);
 
-  // Автоцель: ближайший живой волк в радиусе стрельбы.
-  let target = null;
-  let bestD2 = stats.range * stats.range;
-  for (const w of state.wolves) {
-    if (!w.alive) continue;
-    const dx = w.position.x - hp.x;
-    const dz = w.position.z - hp.z;
-    const d2 = dx * dx + dz * dz;
-    if (d2 < bestD2) { bestD2 = d2; target = w; }
+  const actors = actorList();
+  const heroPositions = [];
+
+  for (const a of actors) {
+    const hp = a.api.root.position;
+    const mv = a.local ? input.moveVec() : a.input;
+    const moving = Math.hypot(mv.x, mv.z) > 0.08;
+    const moveAngle = moving ? Math.atan2(mv.x, mv.z) : 0;
+
+    // Движение: WASD/стрелки или виртуальный стик у локального героя,
+    // вектор от клиента — у копий. Скорость одинаковая (усиления хоста).
+    if (moving) {
+      hp.x += mv.x * stats.speed * dt;
+      hp.z += mv.z * stats.speed * dt;
+      const dc = Math.hypot(hp.x, hp.z);
+      if (dc > RULES.arenaRadius - 2) {
+        hp.x *= (RULES.arenaRadius - 2) / dc;
+        hp.z *= (RULES.arenaRadius - 2) / dc;
+      }
+      for (const o of world.obstacles) {
+        const ox = hp.x - o.x;
+        const oz = hp.z - o.z;
+        const od = Math.hypot(ox, oz);
+        if (od < o.r && od > 0.001) {
+          hp.x = o.x + (ox / od) * o.r;
+          hp.z = o.z + (oz / od) * o.r;
+        }
+      }
+    }
+    hp.y = heightAt(hp.x, hp.z);
+
+    // Автоцель у каждой копии своя: ближайший живой волк в радиусе stats.range.
+    let target = null;
+    let bestD2 = stats.range * stats.range;
+    for (const w of state.wolves) {
+      if (!w.alive) continue;
+      const dx = w.position.x - hp.x;
+      const dz = w.position.z - hp.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestD2) { bestD2 = d2; target = w; }
+    }
+    a.target = target;
+
+    if (target) {
+      const wp = target.position;
+      const t = Math.sqrt(bestD2) / Math.max(1, stats.arrowSpeed);
+      const px = wp.x + target.vel.x * t * 0.9;
+      const pz = wp.z + target.vel.z * t * 0.9;
+      tmpAim.set(px, heightAt(px, pz) + 0.72, pz);
+      a.api.setAim(Math.atan2(px - hp.x, pz - hp.z));
+      if (a.local) {
+        aimMarker.visible = true;
+        aimMarker.position.set(wp.x, heightAt(wp.x, wp.z) + 0.08, wp.z);
+        aimMarker.scale.setScalar(1 + Math.sin(flow.time * 7) * 0.08);
+      }
+    } else {
+      if (a.local) aimMarker.visible = false;
+      if (moving) a.api.setAim(moveAngle);
+    }
+
+    a.api.update(dt, moving, moveAngle);
+    a.moving = moving;
+    a.moveAngle = moveAngle;
+
+    // Автоматическая стрельба: у каждой копии свой таймер, но общие
+    // характеристики прогресса хоста. Бафф шоро проверяем по позиции копии.
+    const inShoro = isShoroInRangeAt(hp);
+    let fireTimer = a.fireTimer - dt * (inShoro ? RULES.shoro.fireRateMult : 1);
+    if (target && fireTimer <= 0) {
+      fireTimer = stats.cooldown;
+      a.api.bowTip.getWorldPosition(tmpV);
+      tmpV.y = Math.max(tmpV.y, heightAt(tmpV.x, tmpV.z) + 0.4);
+      const origin = tmpV.clone();
+      const targetPoint = tmpAim.clone();
+      arrows.spawn(origin, targetPoint, {
+        speed: stats.arrowSpeed,
+        damage: stats.damage,
+        pierce: stats.pierce,
+      });
+      state.shots += 1;
+      a.api.fire();
+      if (a.local) sfx.shoot();
+      if (isNetHost() && coop.conns.size > 0) {
+        coop.broadcast({ t: 'arrow',
+          o: [+origin.x.toFixed(2), +origin.y.toFixed(2), +origin.z.toFixed(2)],
+          p: [+targetPoint.x.toFixed(2), +targetPoint.y.toFixed(2), +targetPoint.z.toFixed(2)],
+          sp: stats.arrowSpeed, dm: stats.damage, pr: stats.pierce });
+      }
+    }
+    a.fireTimer = fireTimer;
+    heroPositions.push({ x: hp.x, z: hp.z, slot: a.local ? 0 : a.slot });
   }
-  state.target = target;
 
-  if (target) {
-    // Упреждение: волк бежит, стрела летит t секунд.
-    const wp = target.position;
-    const t = Math.sqrt(bestD2) / Math.max(1, stats.arrowSpeed);
-    const px = wp.x + target.vel.x * t * 0.9;
-    const pz = wp.z + target.vel.z * t * 0.9;
-    tmpAim.set(px, heightAt(px, pz) + 0.72, pz);
-    hero.setAim(Math.atan2(px - hp.x, pz - hp.z));
-    aimMarker.visible = true;
-    aimMarker.position.set(wp.x, heightAt(wp.x, wp.z) + 0.08, wp.z);
-    aimMarker.scale.setScalar(1 + Math.sin(flow.time * 7) * 0.08);
-  } else {
-    aimMarker.visible = false;
-    if (moving) hero.setAim(Math.atan2(mv.x, mv.z));
-  }
-
-  hero.update(dt, moving, Math.atan2(mv.x, mv.z));
-
-  // Автоматическая стрельба по ближайшему волку — кнопка огня не нужна.
-  // В круге бабушки с шоро таймер стрельбы идёт в 1.5 раза быстрее.
-  state.fireTimer -= dt * (state.shoroInRange ? RULES.shoro.fireRateMult : 1);
-  if (target && state.fireTimer <= 0) {
-    state.fireTimer = stats.cooldown;
-    hero.bowTip.getWorldPosition(tmpV);
-    tmpV.y = Math.max(tmpV.y, heightAt(tmpV.x, tmpV.z) + 0.4);
-    arrows.spawn(tmpV, tmpAim, {
-      speed: stats.arrowSpeed,
-      damage: stats.damage,
-      pierce: stats.pierce,
-    });
-    state.shots += 1;
-    hero.fire();
-    sfx.shoot();
-  }
-
-  // Волки всегда преследуют Жолчу. Урон ограничен общим кадром неуязвимости.
+  // Волки охотятся на ближайшего из трёх героев. Урон по-прежнему общий:
+  // укус любого героя списывает здоровье из state.health.
+  const hp = heroPos();
   const ctx = {
     heroPos: hp,
+    heroes: heroPositions,
     heightAt,
     obstacles: world.obstacles,
     wolves: state.wolves,
@@ -585,18 +737,18 @@ function updatePlaying(dt) {
     return;
   }
 
-  // Таймер облавы, новые волны и победа на рассвете.
+  // Таймер облавы, новые волны и победа на рассвете — один на всю комнату.
   for (const ev of flow.update(dt, aliveCount())) {
     handleFlowEvent(ev);
     if (state.mode !== 'playing') { syncHud(); return; }
   }
 
-  // Сбор «Мураса» и проверка нового уровня.
-  orbs.update(dt, hp, heightAt, stats.pickupRadius, collectMuras);
+  // Сбор «Мураса»: борсок летит к ближайшему герою и засчитывается его слоту.
+  orbs.update(dt, heroPositions, heightAt, stats.pickupRadius, collectMuras);
   syncHud();
   if (progress.pending > 0) openLevelUp();
 
-  // Камера плавно следует, не проваливается под землю.
+  // Камера хоста/соло-игрока следует за локальным Жолчу.
   tmpV.copy(hp).add(camOffset);
   const k = 1 - Math.exp(-5 * dt);
   camera.position.lerp(tmpV, k);
@@ -604,12 +756,498 @@ function updatePlaying(dt) {
   if (camera.position.y < minY) camera.position.y = minY;
   camera.lookAt(hp.x, hp.y + 3.1, hp.z);
 }
+// ---------- КООП-ТЕСТ: снапшоты хоста и клиентский рендер ----------
+// Формат намеренно компактный (массивы вместо повторяющихся ключей): 44 волка
+// и до 180 борсоков летят при 12 Гц. Это тестовый срез, не продакшн-протокол.
+
+function snapWolfRow(w) {
+  const p = w.mesh.position;
+  const r = w.mesh.rotation;
+  return [
+    w.id, w.isStrong ? 1 : 0,
+    +p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2),
+    +r.x.toFixed(3), +r.y.toFixed(3), +r.z.toFixed(3),
+    +w.material.opacity.toFixed(2),
+    +w.hp.toFixed(1), w.maxHp, w.state, +w.dieT.toFixed(2),
+    +w.flash.toFixed(2), +w.lunge.toFixed(2), +w.trotT.toFixed(2),
+    +w.speed.toFixed(2), +w.bitePower.toFixed(2), +w.biteRange.toFixed(2),
+    +w.hitRadius.toFixed(2), +w.scaleFactor.toFixed(2),
+    +w.vel.x.toFixed(2), +w.vel.z.toFixed(2), +w.biteTimer.toFixed(2),
+  ];
+}
+
+function captureCoopSnapshot() {
+  coopSnapSeq += 1;
+  const hp = heroPos();
+  const heroes = [[0,
+    +hp.x.toFixed(3), +hp.z.toFixed(3), +hero.aimAngle.toFixed(3),
+    localActor.moving ? 1 : 0, +localActor.moveAngle.toFixed(3)]];
+  for (const a of remoteActors.values()) {
+    const p = a.api.root.position;
+    heroes.push([a.slot,
+      +p.x.toFixed(3), +p.z.toFixed(3), +a.api.aimAngle.toFixed(3),
+      a.moving ? 1 : 0, +a.moveAngle.toFixed(3)]);
+  }
+  const span = shoro.setupSpan;
+  let shoroTime = 0;
+  let shoroAuraVisible = false;
+  if (shoro.state === 'entering') shoroTime = RULES.shoro.setupTime * (1 - shoro.remaining / span);
+  else if (shoro.state === 'active') {
+    shoroTime = RULES.shoro.setupTime;
+    shoroAuraVisible = true;
+  } else if (shoro.state === 'leaving') shoroTime = RULES.shoro.setupTime * (shoro.remaining / span);
+  return {
+    v: 1, seq: coopSnapSeq, mode: state.mode,
+    flow: [flow.phase, flow.time, flow.waveIndex, flow.spawnTimer],
+    pr: {
+      lv: progress.level, xp: progress.xp, next: progress.xpToNext,
+      pend: progress.pendingLevels.slice(), ranks: { ...progress.ranks },
+      stats: { ...progress.stats },
+    },
+    st: {
+      hp: state.health, ft: state.fireTimer, inv: state.invuln,
+      k: state.kills, m: state.muras, sk: state.strongKills,
+      ws: state.waveSpawned, sh: state.shots, hi: state.hits,
+      col: state.collected.slice(),
+    },
+    h: heroes,
+    sh: [
+      shoro.state, shoro.kind, shoro.timer, shoro.visitNumber,
+      shoro.wave5Triggered ? 1 : 0, shoro.wave5Pending ? 1 : 0,
+      shoroCenter.x, shoroCenter.z,
+      grandma.root.position.x, grandma.root.position.z, shoroTime,
+      shoroAuraVisible ? 1 : 0, isShoroInRangeAt(hp) ? 1 : 0,
+      shoroObstacle ? [shoroObstacle.x, shoroObstacle.z, shoroObstacle.r] : null,
+    ],
+    w: state.wolves.map(snapWolfRow),
+    o: [orbs.time, orbs.list.map((o) => [
+      +o.x.toFixed(2), +o.z.toFixed(2), o.value, o.kind === 'kurut' ? 1 : 0,
+      o.pull ? 1 : 0, +o.age.toFixed(2), +o.speed.toFixed(2), +o.seed.toFixed(2),
+    ])],
+  };
+}
+
+function coopSimTick(dt) {
+  if (!isNetHost() || !coop || coop.conns.size === 0 || state.mode === 'title') return;
+  coopSnapAcc += dt;
+  if (coopSnapAcc < 1 / 12) return;
+  coopSnapAcc = 0;
+  try {
+    const snap = captureCoopSnapshot();
+    coopSnapBytes = JSON.stringify(snap).length;
+    coop.broadcast({ t: 'snap', d: snap });
+  } catch (err) {
+    console.error('[coop] snapshot failed', err);
+  }
+}
+
+function syncClientWolves(rows) {
+  const seen = new Set();
+  for (const r of rows) {
+    const [id, strong, x, y, z, rx, ry, rz, op, hp, mh, st, dieT, fl, lu, tt, sp, bp, br, hr, sf, vx, vz, bt] = r;
+    seen.add(id);
+    let w = clientWolfMap.get(id);
+    if (!w) {
+      w = new Wolf(scene, x, z, heightAt, { strong: !!strong, hp: mh, speed: sp });
+      clientWolfMap.set(id, w);
+      state.wolves.push(w);
+    }
+    w.isStrong = !!strong;
+    w.scaleFactor = sf;
+    w.mesh.scale.setScalar(sf);
+    w.maxHp = mh;
+    w.hp = hp;
+    w.speed = sp;
+    w.bitePower = bp;
+    w.biteRange = br;
+    w.hitRadius = hr;
+    w.state = st;
+    w.dieT = dieT;
+    w.flash = fl;
+    w.lunge = lu;
+    w.trotT = tt;
+    w.biteTimer = bt;
+    w.vel.set(vx, 0, vz);
+    w.mesh.position.set(x, y, z);
+    w.mesh.rotation.set(rx, ry, rz);
+    w.material.opacity = op;
+    const e = fl * 0.95;
+    w.material.emissive.setRGB(e, e * 0.5, e * 0.28);
+  }
+  for (const [id, w] of [...clientWolfMap]) {
+    if (seen.has(id)) continue;
+    clientWolfMap.delete(id);
+    const idx = state.wolves.indexOf(w);
+    if (idx >= 0) state.wolves.splice(idx, 1);
+    w.dispose(scene);
+  }
+}
+
+function syncClientShoro(sh) {
+  shoro.state = sh[0];
+  shoro.kind = sh[1];
+  shoro.timer = sh[2];
+  shoro.visitNumber = sh[3];
+  shoro.wave5Triggered = !!sh[4];
+  shoro.wave5Pending = !!sh[5];
+  shoroCenter.x = sh[6];
+  shoroCenter.z = sh[7];
+  const gx = sh[8];
+  const gz = sh[9];
+  const gt = sh[10];
+  const aura = !!sh[11];
+  const inside = !!sh[12];
+  const obstacle = sh[13];
+  if (shoro.visible) {
+    grandma.root.position.set(gx, heightAt(gx, gz), gz);
+    grandma.root.visible = true;
+    grandma.setTime(gt);
+  } else {
+    grandma.root.visible = false;
+  }
+  if (aura) {
+    shoroAura.place(shoroCenter.x, shoroCenter.z);
+    shoroAura.update(flow.time, inside);
+  } else {
+    shoroAura.hide();
+  }
+  if (obstacle) {
+    if (!shoroObstacle) {
+      shoroObstacle = { x: obstacle[0], z: obstacle[1], r: obstacle[2] };
+      world.obstacles.push(shoroObstacle);
+    } else {
+      shoroObstacle.x = obstacle[0];
+      shoroObstacle.z = obstacle[1];
+      shoroObstacle.r = obstacle[2];
+    }
+  } else if (shoroObstacle) {
+    removeShoroObstacle();
+  }
+}
+
+function applyCoopMode(prevMode, s) {
+  const m = s.mode;
+  if (m === 'playing') {
+    if (prevMode !== 'playing') {
+      ui.showTitle(false);
+      ui.hideEnd();
+      ui.hideLevelUp();
+      ui.showPause(false);
+      ui.showHUD(true);
+    }
+  } else if (m === 'title') {
+    ui.showTitle(true);
+    ui.showHUD(false);
+    ui.hideEnd();
+    ui.hideLevelUp();
+    ui.showPause(false);
+  } else if (m === 'levelup') {
+    if (prevMode !== 'levelup') ui.showBanner('Хост выбирает усиление…', 1400);
+  } else if (m === 'victory' || m === 'defeat') {
+    if (prevMode !== 'victory' && prevMode !== 'defeat') {
+      ui.showHUD(false);
+      ui.hideLevelUp();
+      ui.showPause(false);
+      ui.showEnd(m === 'victory', {
+        level: progress.level,
+        kills: state.kills,
+        time: flow.time,
+        muras: state.muras,
+      });
+    }
+  }
+}
+
+function applyCoopSnapshot(s) {
+  if (!isClientView() || !s || s.v !== 1) return;
+  if (s.seq <= coopLastSnapSeq) return;
+  coopLastSnapSeq = s.seq;
+  coopLastHostMsg = performance.now();
+  const prevMode = state.mode;
+
+  state.mode = s.mode;
+  flow.phase = s.flow[0];
+  flow.time = s.flow[1];
+  flow.waveIndex = s.flow[2];
+  flow.spawnTimer = s.flow[3];
+
+  progress.level = s.pr.lv;
+  progress.xp = s.pr.xp;
+  progress.xpToNext = s.pr.next;
+  progress.pendingLevels = s.pr.pend.slice();
+  progress.ranks = { ...s.pr.ranks };
+  progress.stats = { ...s.pr.stats };
+
+  state.health = s.st.hp;
+  state.fireTimer = s.st.ft;
+  state.invuln = s.st.inv;
+  state.kills = s.st.k;
+  state.muras = s.st.m;
+  state.strongKills = s.st.sk;
+  state.waveSpawned = s.st.ws;
+  state.shots = s.st.sh;
+  state.hits = s.st.hi;
+  state.collected = s.st.col.slice();
+  state.target = null;
+  state.choices = [];
+
+  // Герои: локальный — это наш `hero`, остальные — отдельные модели.
+  const seen = new Set();
+  for (const row of s.h) {
+    const [slot, x, z, aim, moving, moveAngle] = row;
+    seen.add(slot);
+    const y = heightAt(x, z);
+    if (slot === localSlot) {
+      hero.root.position.set(x, y, z);
+      hero.setAim(aim);
+      hero.update(1 / 45, !!moving, moveAngle);
+    } else {
+      const a = ensureRemoteActor(slot);
+      a.api.root.position.set(x, y, z);
+      a.api.setAim(aim);
+      a.api.update(1 / 45, !!moving, moveAngle);
+      a.moving = !!moving;
+      a.moveAngle = moveAngle;
+    }
+  }
+  for (const [slot, a] of [...remoteActors]) {
+    if (seen.has(slot)) continue;
+    scene.remove(a.api.root);
+    remoteActors.delete(slot);
+  }
+  state.shoroInRange = isShoroInRangeAt(heroPos());
+  state.shoroInRange = state.shoroInRange && shoro.state === 'active';
+
+  syncClientWolves(s.w);
+  orbs.time = s.o[0];
+  orbs.list = s.o[1].map((o) => ({
+    x: o[0], z: o[1], value: o[2], kind: o[3] ? 'kurut' : 'borsok',
+    pull: !!o[4], age: o[5], speed: o[6], seed: o[7],
+  }));
+  orbs.render(heightAt);
+  syncClientShoro(s.sh);
+
+  syncHud();
+  ui.setWave(flow.waveNumber, RULES.waves.length);
+  if (s.flow[2] !== coopLastWaveIndex) {
+    if (coopLastWaveIndex >= 0) ui.showBanner(RULES.waves[s.flow[2]].name, 1800);
+    coopLastWaveIndex = s.flow[2];
+  }
+  applyCoopMode(prevMode, s);
+}
+
+function updateClientFrame(dt) {
+  // Вектор движения — хосту 20 раз в секунду. Стрельба и прокачка остаются у хоста.
+  coopInputAcc += dt;
+  if (coopInputAcc >= 1 / 20) {
+    coopInputAcc = 0;
+    const mv = input.moveVec();
+    if (coop) coop.send({ t: 'in', x: +mv.x.toFixed(3), z: +mv.z.toFixed(3) });
+  }
+  // Стрелы — только визуал: коллизии считает хост, здесь пустой список волков.
+  arrows.update(dt, [], heightAt);
+  syncHud();
+
+  // Камера клиента следует за его собственной копией Жолчу.
+  const hp = hero.root.position;
+  tmpV.copy(hp).add(camOffset);
+  const k = 1 - Math.exp(-5 * dt);
+  camera.position.lerp(tmpV, k);
+  const minY = heightAt(camera.position.x, camera.position.z) + 3;
+  if (camera.position.y < minY) camera.position.y = minY;
+  camera.lookAt(hp.x, hp.y + 3.1, hp.z);
+
+  if (coop && performance.now() - coopLastHostMsg > 6500) coop.loseHost();
+}
 
 let titleT = 0;
 function updateTitleCamera(dt) {
   titleT += dt;
   camera.position.set(13 + Math.sin(titleT * 0.12) * 3, 25, 31);
   camera.lookAt(0, 2, 0);
+}
+
+// ---------- КООП-ТЕСТ: сеть, события и интерфейс ----------
+function updateCoopUI() {
+  const statusEl = document.getElementById('coop-status');
+  const btn = document.getElementById('btn-coop');
+  const startBtn = document.getElementById('btn-start');
+  const roster = document.getElementById('coop-roster');
+  if (statusEl) {
+    let status = '';
+    if (coop) {
+      switch (coop.role) {
+        case 'boot': status = 'Кооп-тест: ищем комнату…'; break;
+        case 'host': status = `Кооп-тест: ты хост, слот 0, игроков ${coop.connectedCount}/3 · ${state.mode === 'playing' ? 'рейд идёт' : 'можно начинать'}`; break;
+        case 'client': status = `Кооп-тест: ты клиент, слот ${coop.slot} · ${state.mode === 'playing' ? 'в рейде' : 'ждём старта хоста'}`; break;
+        case 'full': status = 'Кооп-тест: комната заполнена (3/3). Нажми ещё раз, чтобы попробовать снова, или играй соло.'; break;
+        case 'offline': status = 'Кооп-тест: сеть недоступна. Можно играть соло или попробовать снова.'; break;
+        case 'solo': status = coopNotice || 'Соло-режим'; break;
+        default: break;
+      }
+    }
+    if (statusEl.textContent !== status) statusEl.textContent = status;
+  }
+  if (btn) {
+    const active = !!(coop && (coop.role === 'host' || coop.role === 'client' || coop.role === 'boot'));
+    if (btn.disabled !== active) btn.disabled = active;
+    const label = active ? 'Кооп-тест · активен' : (coop && (coop.role === 'full' || coop.role === 'offline') ? 'Кооп-тест · попробовать снова' : 'Кооп-тест · до 3');
+    if (btn.textContent !== label) btn.textContent = label;
+  }
+  if (startBtn) {
+    const disabled = isClientView();
+    if (startBtn.disabled !== disabled) startBtn.disabled = disabled;
+  }
+  if (roster) {
+    const c = state.collected || [0, 0, 0];
+    let show = false;
+    let text = '';
+    if (coop && (state.mode === 'playing' || state.mode === 'levelup' || state.mode === 'paused')) {
+      if (coop.role === 'host') {
+        show = true;
+        text = `КООП · хост, слот 0 · ${coop.connectedCount}/3 · мурас: 0:${c[0] || 0} 1:${c[1] || 0} 2:${c[2] || 0}`;
+      } else if (coop.role === 'client') {
+        show = true;
+        text = `КООП · ты слот ${coop.slot} · мурас: 0:${c[0] || 0} 1:${c[1] || 0} 2:${c[2] || 0}`;
+      } else if (coop.role === 'solo') {
+        show = true;
+        text = `СОЛО · после отключения хоста · мурас: 0:${c[0] || 0}`;
+      }
+    }
+    roster.classList.toggle('hidden', !show);
+    if (show && roster.textContent !== text) roster.textContent = text;
+  }
+}
+
+function startCoopTimers() {
+  if (coopTimersStarted) return;
+  coopTimersStarted = true;
+  // Heartbeat идёт по таймеру, а не по requestAnimationFrame: фоновая вкладка
+  // хоста не должна считаться мёртвой, пока жива. Мир в фоне просто замирает.
+  setInterval(() => {
+    if (coop && coop.role === 'host') coop.broadcast({ t: 'hb' });
+  }, 500);
+  setInterval(() => {
+    if (coop && coop.role === 'client' && performance.now() - coopLastHostMsg > 6500) coop.loseHost();
+    updateCoopUI();
+  }, 500);
+}
+
+function becomeLocalAfterHostLost() {
+  if (!coop) return;
+  // Клиент больше не смотрит чужой мир: удаляем чужих героев и визуальные
+  // стрелы. Волки, борсоки, прогресс, таймеры уже лежат в локальных объектах
+  // (их каждый снапшот обновлял applyCoopSnapshot), поэтому симуляция просто
+  // продолжается в updatePlaying уже без хоста.
+  // Личный счётчик «кто собрал» переносим из старого слота в локальный слот 0:
+  // после отделения бывший клиент — уже самостоятельный хост.
+  if (localSlot > 0) {
+    const mine = state.collected[localSlot] || 0;
+    state.collected = [mine, 0, 0];
+  }
+  localSlot = 0;
+  clearRemoteActors();
+  clientWolfMap.clear();
+  arrows.clear();
+  if (state.mode === 'levelup' || state.mode === 'paused') state.mode = 'playing';
+  if (state.mode === 'playing') {
+    ui.showTitle(false);
+    ui.hideEnd();
+    ui.hideLevelUp();
+    ui.showPause(false);
+    ui.showHUD(true);
+  }
+  state.target = null;
+  aimMarker.visible = false;
+  input.reset();
+  coopNotice = 'Хост отключился — продолжаешь один';
+  coopLastSnapSeq = -1;
+  ui.showBanner(coopNotice, 2400);
+  syncHud();
+  updateCoopUI();
+}
+
+function onCoopEvent(ev) {
+  switch (ev.type) {
+    case 'role': {
+      if (ev.role === 'client') {
+        localSlot = ev.slot;
+        coopLastHostMsg = performance.now();
+        coopLastSnapSeq = -1;
+        coopLastWaveIndex = 0;
+        coopNotice = '';
+      } else if (ev.role === 'host') {
+        localSlot = 0;
+        coopLastSnapSeq = -1;
+        coopNotice = '';
+      }
+      updateCoopUI();
+      break;
+    }
+    case 'peer-join': {
+      if (isNetHost()) {
+        ensureRemoteActor(ev.slot, true);
+        coopSnapAcc = 999;
+      }
+      updateCoopUI();
+      break;
+    }
+    case 'peer-leave': {
+      removeRemoteActor(ev.slot);
+      updateCoopUI();
+      break;
+    }
+    case 'message': {
+      const m = ev.msg;
+      if (!m || typeof m !== 'object') return;
+      if (isNetHost()) {
+        if (m.t === 'in') {
+          const a = remoteActors.get(ev.slot);
+          if (!a) return;
+          const x = Number(m.x);
+          const z = Number(m.z);
+          if (Number.isFinite(x) && Number.isFinite(z)) {
+            a.input.x = Math.max(-1, Math.min(1, x));
+            a.input.z = Math.max(-1, Math.min(1, z));
+          }
+        }
+        return;
+      }
+      if (isClientView()) {
+        coopLastHostMsg = performance.now();
+        if (m.t === 'hb') return;
+        if (m.t === 'snap') { applyCoopSnapshot(m.d); return; }
+        if (m.t === 'arrow') {
+          try {
+            arrows.spawn(
+              new THREE.Vector3(m.o[0], m.o[1], m.o[2]),
+              new THREE.Vector3(m.p[0], m.p[1], m.p[2]),
+              { speed: Number(m.sp) || RULES.hero.arrowSpeed, damage: Number(m.dm) || 1, pierce: Number(m.pr) || 0 }
+            );
+          } catch (err) {}
+        }
+      }
+      break;
+    }
+    case 'host-lost': {
+      becomeLocalAfterHostLost();
+      break;
+    }
+  }
+}
+
+function startCoop() {
+  if (!coop) {
+    coop = new CoopNet({ roomId: COOP_ROOM, maxPlayers: 3, onEvent: onCoopEvent });
+  }
+  if (coop.role === 'host' || coop.role === 'client' || coop.role === 'boot') return;
+  coopNotice = '';
+  localSlot = 0;
+  coopLastSnapSeq = -1;
+  coopLastWaveIndex = 0;
+  startCoopTimers();
+  coop.start();
+  updateCoopUI();
 }
 
 // Отладочный API для headless-проверок.
@@ -657,8 +1295,24 @@ window.__NOOMAT__ = {
     borsok: orbs.isBorsok,
     upgrades: { ...progress.ranks },
     stats: { ...progress.stats },
+    coopRole: coop ? coop.role : null,
+    coopSlot: localSlot,
+    coopSlots: coop ? coop.remoteSlots : [],
+    collected: state.collected.slice(),
+    coopSnapSeq,
+    coopSnapBytes,
   }),
   start: () => start(),
+  startCoop: () => startCoop(),
+  getActors: () => actorList().map((a) => ({
+    slot: a.local ? 0 : a.slot,
+    x: +a.api.root.position.x.toFixed(2),
+    z: +a.api.root.position.z.toFixed(2),
+    aim: +a.api.aimAngle.toFixed(2),
+  })),
+  spawnOrb: (x, z, value = 1, kind = 'borsok') => (
+    orbs.spawn(Number(x), Number(z), Number(value) || 1, kind === 'kurut' ? 'kurut' : 'borsok')
+  ),
   spawnWolf: (strong = false, x = null, z = null) => {
     if (state.mode === 'title' || state.mode === 'victory' || state.mode === 'defeat') start();
     if (state.mode !== 'playing') return null;
@@ -739,14 +1393,18 @@ function simulate(dt) {
 
   world.update(dt);
   music.setMode(state.mode);
-  if (state.mode === 'playing') {
-    updatePlaying(dt);
-  } else if (state.mode === 'title') {
+  if (state.mode === 'title') {
     updateTitleCamera(dt);
     hero.update(dt, false, 0);
+  } else if (isClientView()) {
+    // Клиент не считает волков и волны — он рисует снапшоты хоста.
+    updateClientFrame(dt);
+  } else if (state.mode === 'playing') {
+    updatePlaying(dt);
   } else if (state.mode === 'paused' || state.mode === 'levelup') {
     camera.lookAt(heroPos().x, heroPos().y + 1.2, heroPos().z);
   }
+  if (isNetHost()) coopSimTick(dt);
 
   if (DEBUG) {
     debugT += dt;
@@ -812,7 +1470,18 @@ function frame(now) {
   renderer.render(scene, camera);
 }
 
+const btnCoop = document.getElementById('btn-coop');
+if (btnCoop) {
+  btnCoop.addEventListener('click', () => {
+    ensureAudio();
+    startCoop();
+  });
+}
+startCoopTimers();
+updateCoopUI();
+
 hero.root.position.set(0, heightAt(0, 7), 7);
 hero.setAim(Math.PI);
 if (AUTOSTART) start();
+if (COOP_AUTO) startCoop();
 requestAnimationFrame(frame);

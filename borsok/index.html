@@ -16,6 +16,7 @@
 
   <!-- HUD -->
   <div id="hud" class="hidden">
+    <div id="coop-roster" class="coop-roster hidden"></div>
     <div class="hud-left">
       <div class="hud-top">
         <span id="wave-label">Волна 1 / 5</span>
@@ -55,6 +56,8 @@
       <h2>Волчья облава</h2>
       <p class="tagline">Волчья стая идёт по следу. Беги, собирай мурас предков и выбирай, каким героем станешь. Продержись до рассвета.</p>
       <button id="btn-start" class="big-btn">Начать облаву</button>
+      <button id="btn-coop" class="ghost-btn coop-btn">Кооп-тест · до 3</button>
+      <div id="coop-status" class="coop-status" aria-live="polite"></div>
       <div class="hints">
         <div class="hint">
           <h3>ПК</h3>
@@ -101,6 +104,7 @@
 
   <div id="debug" class="hidden"></div>
 
+  <script src="vendor/peerjs.min.js"></script>
   <script type="module" src="main.js"></script>
 </body>
 </html>

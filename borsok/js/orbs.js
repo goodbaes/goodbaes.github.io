@@ -83,14 +83,35 @@ export class XpOrbs {
     }
   }
 
+  // heroPos: одна позиция {x,z} (обычная одиночная игра) или массив
+  // {x,z,slot} для кооперативного теста. В коопе каждый борсок летит к
+  // ближайшему герою и при сборе сообщает onCollect(value, slot) — так
+  // можно вести личный счётчик «кто собрал». Старые вызовы с одной
+  // позицией работают как раньше (slot === undefined).
   update(dt, heroPos, heightAt, magnetRadius, onCollect) {
     this.time += dt;
     const list = this.list;
+    const many = Array.isArray(heroPos);
     for (let i = list.length - 1; i >= 0; i--) {
       const o = list[i];
       o.age += dt;
-      let dx = heroPos.x - o.x;
-      let dz = heroPos.z - o.z;
+      let hx;
+      let hz;
+      let owner;
+      if (many) {
+        let best = Infinity;
+        for (const h of heroPos) {
+          if (!h) continue;
+          const d2 = (h.x - o.x) * (h.x - o.x) + (h.z - o.z) * (h.z - o.z);
+          if (d2 < best) { best = d2; hx = h.x; hz = h.z; owner = h.slot; }
+        }
+        if (hx === undefined) continue;
+      } else {
+        hx = heroPos.x;
+        hz = heroPos.z;
+      }
+      let dx = hx - o.x;
+      let dz = hz - o.z;
       const d = Math.hypot(dx, dz);
       if (o.pull || d <= magnetRadius) {
         o.pull = true;
@@ -100,15 +121,21 @@ export class XpOrbs {
           o.x += (dx / d) * step;
           o.z += (dz / d) * step;
         }
-        dx = heroPos.x - o.x;
-        dz = heroPos.z - o.z;
+        dx = hx - o.x;
+        dz = hz - o.z;
         if (Math.hypot(dx, dz) <= 0.55) {
           list.splice(i, 1);
-          onCollect(o.value);
+          onCollect(o.value, owner);
         }
       }
     }
+    this.render(heightAt);
+  }
 
+  // Только отрисовка текущего списка (без физики притяжения). Нужна
+  // клиенту коопа: он получает список борсоков в снапшоте хоста.
+  render(heightAt) {
+    const list = this.list;
     let nb = 0;
     let nk = 0;
     for (let i = 0; i < list.length; i++) {
