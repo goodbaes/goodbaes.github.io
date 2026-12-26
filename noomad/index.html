@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#171a2e">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E%3Crect width=%2264%22 height=%2264%22 rx=%2214%22 fill=%22%23171a2e%22/%3E%3Cpath d=%22M32 7 42 27 54 22 46 46H18l-8-24 12 5z%22 fill=%22%23f2ead9%22/%3E%3Ccircle cx=%2232%22 cy=%2242%22 r=%225%22 fill=%22%23ffb45e%22/%3E%3C/svg%3E">
+  <title>НООМАТ — Волчья облава</title>
+  <link rel="preload" href="art/fonts/BalsamiqSans-Regular.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="preload" href="art/fonts/BalsamiqSans-Bold.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="cinematic">
+  <canvas id="game"></canvas>
+  <div id="hurt"></div>
+
+  <!-- HUD -->
+  <div id="hud" class="hidden">
+    <div id="coop-roster" class="coop-roster hidden"></div>
+    <div class="hud-left">
+      <div class="hud-top">
+        <span id="wave-label">Волна 1 / 5</span>
+        <span id="time-left">2:30</span>
+      </div>
+      <div class="bar-row"><span class="bar-name">Жолчу</span>
+        <div class="bar"><div id="health-fill" class="fill health"></div></div>
+      </div>
+      <div class="bar-row"><span class="bar-name" id="level-label">Ур. 1</span>
+        <div class="bar slim"><div id="xp-fill" class="fill xp"></div></div>
+      </div>
+    </div>
+    <button id="btn-pause" class="icon-btn" aria-label="Пауза">II</button>
+  </div>
+
+  <div id="banner"></div>
+
+  <!-- Бабушка с шоро: подсказка и таймер шоро-баффа -->
+  <div id="shoro-hud" class="shoro-hud hidden" role="status">
+    <div id="shoro-title" class="shoro-title">Бабушка с шоро</div>
+    <div id="shoro-sub" class="shoro-sub"></div>
+  </div>
+
+  <!-- Финал: босс «Смог» после всех 5 волн -->
+  <div id="smog-overlay" aria-hidden="true">
+    <div class="smog-haze"></div>
+    <div class="smog-cloud smog-cloud-a"></div>
+    <div class="smog-cloud smog-cloud-b"></div>
+    <div class="smog-cloud smog-cloud-c"></div>
+  </div>
+  <div id="boss-vignette" aria-hidden="true"></div>
+  <div id="boss-hud" class="boss-hud hidden" role="status">
+    <div class="boss-hud-top">
+      <span class="boss-kicker">Финал</span>
+      <span id="boss-name" class="boss-name">Смог</span>
+      <span id="boss-state" class="boss-state">Туман сгущается…</span>
+    </div>
+    <div class="boss-bar"><div id="boss-fill" class="fill boss"></div></div>
+    <div id="boss-hint" class="boss-hint">Стреляй по Смогу и уходи из тёмных кругов</div>
+  </div>
+
+  <!-- Интро-сцена без текста: Жолчу с комузом на ковре, вой волков, подъём.
+       Сцена ждёт первого жеста ( браузер не даёт звук без него ) — пульсирующая
+       иконка «играть» внизу; после жеста комуз звучит с самого начала. -->
+  <div id="intro-ui" class="intro-ui hidden">
+    <div class="intro-vignette" aria-hidden="true"></div>
+    <button id="intro-start" class="intro-start" type="button" aria-label="Начать">
+      <span class="intro-start-ring" aria-hidden="true"></span>
+      <span class="intro-start-play" aria-hidden="true"></span>
+    </button>
+  </div>
+
+  <!-- Финал без HUD: одинокий комуз; титры «музыка» (2 с) → «автор», QR-слот -->
+  <div id="ending-ui" class="ending-ui hidden" aria-live="polite">
+    <div class="ending-vignette" aria-hidden="true"></div>
+    <div id="credits-music" class="credits-card hidden">
+      <div class="ending-kicker">НООМАТ</div>
+      <div class="credits-role">музыка:</div>
+      <div class="credits-name">AigineCRC</div>
+      <div class="credits-sub">Улуу Тоолор (оң кол)</div>
+    </div>
+    <div id="credits-author" class="credits-card hidden">
+      <div class="ending-kicker">НООМАТ</div>
+      <div class="credits-role">автор</div>
+      <div class="credits-name">Руслан Бексултанов</div>
+      <div class="credits-sub credits-link">instagram.com/rbk.insta</div>
+      <div id="ending-qr" class="ending-qr hidden">
+        <img id="ending-qr-img" alt="QR-код">
+        <div id="ending-qr-caption" class="ending-qr-caption"></div>
+      </div>
+    </div>
+    <button id="ending-replay" class="ending-replay" type="button" aria-label="Сыграть ещё раз" title="Сыграть ещё раз">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5a7 7 0 1 0 6.65 9.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M12 2.5 15.2 5 12 7.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </div>
+
+  <!-- Затемнение для смерти/финала и мягкое затемнение паузы (без текста) -->
+  <div id="cinema-fade" class="cinema-fade" aria-hidden="true"></div>
+  <div id="pause-dim" class="pause-dim" aria-hidden="true"></div>
+
+  <!-- Сенсорное управление: только стик, стрельба автоматическая -->
+  <div id="touch-controls" class="hidden">
+    <div id="joy-zone">
+      <div id="joy-base"></div>
+      <div id="joy-knob"></div>
+    </div>
+  </div>
+
+  <!-- Титульный экран -->
+  <div id="title" class="screen">
+    <div class="title-veil"></div>
+    <div class="title-content">
+      <h1>НООМАТ</h1>
+      <h2>Волчья облава</h2>
+      <p class="tagline">Волчья стая идёт по следу. Беги, собирай мурас предков и выбирай, каким героем станешь. Продержись до рассвета.</p>
+      <button id="btn-start" class="big-btn">Начать облаву</button>
+      <div id="coop-status" class="coop-status" aria-live="polite"></div>
+      <div class="hints">
+        <div class="hint">
+          <h3>ПК</h3>
+          <p>WASD / стрелки — движение<br>Жолчу сам целится и стреляет<br>P / Esc — пауза, R — заново, M — музыка</p>
+        </div>
+        <div class="hint">
+          <h3>Телефон</h3>
+          <p>Только джойстик слева — движение<br>Стрельба автоматическая<br>На новом уровне — выбор из трёх усилений</p>
+        </div>
+      </div>
+      <p class="music-credit">♪ Музыка: «Улуу Тоолор» (оң кол) — AigineCRC</p>
+    </div>
+  </div>
+
+  <!-- Прокачка: три усиления на выбор -->
+  <div id="levelup-screen" class="screen veil hidden" role="dialog" aria-modal="true" aria-labelledby="levelup-title">
+    <div class="levelup-panel">
+      <div class="levelup-kicker" id="levelup-kicker">Уровень 2</div>
+      <h2 id="levelup-title">Выбери дар предков</h2>
+      <p class="levelup-sub">Мурас предков открывает новую силу. Выбери одно из трёх усилений.</p>
+      <div id="upgrade-cards" class="upgrade-cards"></div>
+    </div>
+  </div>
+
+  <!-- Пауза -->
+  <div id="pause-screen" class="screen veil hidden">
+    <div class="panel">
+      <h2>Пауза</h2>
+      <button id="btn-resume" class="big-btn">Продолжить</button>
+      <button id="btn-restart-pause" class="ghost-btn">Начать заново</button>
+      <button id="btn-music" class="ghost-btn" aria-pressed="true">Музыка: вкл</button>
+    </div>
+  </div>
+
+  <!-- Победа / поражение -->
+  <div id="end-screen" class="screen veil hidden">
+    <div class="panel">
+      <h2 id="end-title">Рассвет встречен</h2>
+      <p id="end-desc"></p>
+      <button id="btn-again" class="big-btn">Сыграть снова</button>
+      <p class="small-hint">или клавиша R</p>
+    </div>
+  </div>
+
+  <div id="debug" class="hidden"></div>
+
+  <script src="vendor/peerjs.min.js"></script>
+  <script type="module" src="main.js"></script>
+</body>
+</html>
