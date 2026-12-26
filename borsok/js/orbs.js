@@ -98,12 +98,18 @@ export class XpOrbs {
       let hx;
       let hz;
       let owner;
+      let pullRadius = magnetRadius;
       if (many) {
         let best = Infinity;
         for (const h of heroPos) {
           if (!h) continue;
           const d2 = (h.x - o.x) * (h.x - o.x) + (h.z - o.z) * (h.z - o.z);
-          if (d2 < best) { best = d2; hx = h.x; hz = h.z; owner = h.slot; }
+          const r = h.r ?? magnetRadius;
+          // У каждого героя свой радиус подбора (усиление). Уже летящий
+          // борсок догоняет ближайшего героя, даже если тот вне радиуса.
+          if (d2 < best && (o.pull || d2 <= r * r)) {
+            best = d2; hx = h.x; hz = h.z; owner = h.slot; pullRadius = r;
+          }
         }
         if (hx === undefined) continue;
       } else {
@@ -113,7 +119,7 @@ export class XpOrbs {
       let dx = hx - o.x;
       let dz = hz - o.z;
       const d = Math.hypot(dx, dz);
-      if (o.pull || d <= magnetRadius) {
+      if (o.pull || d <= pullRadius) {
         o.pull = true;
         o.speed = Math.min(26, o.speed + 34 * dt);
         const step = Math.min(d, Math.max(5, o.speed) * dt);

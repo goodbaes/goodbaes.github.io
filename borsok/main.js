@@ -1,5 +1,5 @@
 import * as THREE from './vendor/three.module.js';
-import { RULES, SurvivalFlow, Progression, ShoroVisit } from './js/rules.js';
+import { RULES, SurvivalFlow, Progression, ShoroVisit, upgradeById } from './js/rules.js';
 import { createWorld, riverX } from './js/world.js';
 import { createHero } from './js/hero.js';
 import { Wolf } from './js/wolf.js';
@@ -104,6 +104,7 @@ const state = {
   choices: [],
   target: null,
   shoroInRange: false,
+  choosing: false, // локальный герой сейчас выбирает усиление (в коопе без паузы)
   // Кооп-тест: сколько мураса собрал каждый слот (0 — хост/локальный игрок).
   collected: [0, 0, 0],
 };
@@ -133,6 +134,8 @@ let coopSnapPrev = null;
 let coopSnapLatest = null;
 let coopRenderX = 0;
 let coopRenderZ = 0;
+let coopPickPending = false;
+let coopClientChoiceKey = '';
 let coopNotice = '';
 let coopTimersStarted = false;
 
@@ -164,6 +167,11 @@ function resetRemoteActor(actor) {
   actor.moving = false;
   actor.moveAngle = 0;
   actor.lastInputSeq = -1;
+  actor.progress.reset();
+  actor.health = actor.progress.stats.maxHealth;
+  actor.invuln = 0;
+  actor.choosing = false;
+  actor.choices = [];
 }
 
 function ensureRemoteActor(slot, fresh = false) {
@@ -180,6 +188,11 @@ function ensureRemoteActor(slot, fresh = false) {
       moving: false,
       moveAngle: 0,
       lastInputSeq: -1,
+      progress: new Progression(),
+      health: RULES.hero.maxHealth,
+      invuln: 0,
+      choosing: false,
+      choices: [],
     };
     remoteActors.set(slot, actor);
     resetRemoteActor(actor);
@@ -214,7 +227,16 @@ const localActor = {
   slot: 0,
   local: true,
   get api() { return hero; },
-  get input() { return input.moveVec(); },
+  get input() { return state.choosing ? { x: 0, z: 0 } : input.moveVec(); },
+  get progress() { return progress; },
+  get health() { return state.health; },
+  set health(v) { state.health = v; },
+  get invuln() { return state.invuln; },
+  set invuln(v) { state.invuln = v; },
+  get choosing() { return state.choosing; },
+  set choosing(v) { state.choosing = v; },
+  get choices() { return state.choices; },
+  set choices(v) { state.choices = v; },
   get fireTimer() { return state.fireTimer; },
   set fireTimer(v) { state.fireTimer = v; },
   get target() { return state.target; },
@@ -449,44 +471,100 @@ function syncHud() {
   ui.setTimer(flow.timeLeft);
 }
 
+function actorBySlot(slot) {
+  if (slot === 0) return localActor;
+  return remoteActors.get(slot) || null;
+}
+
 function collectMuras(value, slot) {
   const owner = Number.isInteger(slot) ? slot : 0;
   state.muras += value;
   if (!Array.isArray(state.collected)) state.collected = [0, 0, 0];
   state.collected[owner] = (state.collected[owner] || 0) + value;
-  const before = progress.level;
-  progress.addXp(value);
-  if (progress.level > before) sfx.levelUp();
+  const actor = actorBySlot(owner);
+  if (!actor) return;
+  // У каждого героя своя Progression: опыт и усиления больше не общие.
+  const prog = actor.progress;
+  const before = prog.level;
+  prog.addXp(value);
+  if (prog.level > before) sfx.levelUp();
 }
 
-function openLevelUp() {
-  state.mode = 'levelup';
+// В соло (и у хоста без подключённых клиентов) выбор усиления по-прежнему
+// ставит всю игру на паузу. В активном коопе мир продолжается: выбравший
+// герой стоит на месте, не получает урона, а после выбора получает 3 с
+// неуязвимости. У каждого слота своя Progression и свои три карточки.
+function isCoopRunActive() {
+  if (!coop) return false;
+  if (coop.role === 'host') return coop.conns.size > 0;
+  return coop.role === 'client';
+}
+
+function beginLocalChoose() {
+  if (state.choosing) return;
+  state.choosing = true;
   state.choices = progress.rollChoices();
-  state.target = null;
-  aimMarker.visible = false;
+  if (isCoopRunActive()) {
+    state.mode = 'playing';
+  } else {
+    state.mode = 'levelup';
+    state.target = null;
+    aimMarker.visible = false;
+  }
   ui.showLevelUp(progress.pendingLevels[0] ?? progress.level, state.choices, progress.ranks);
 }
 
-function chooseUpgrade(id) {
-  if (isClientView()) return;
-  if (state.mode !== 'levelup') return;
-  const res = progress.choose(id);
-  if (!res) return;
-  if (res.heal > 0) {
-    state.health = Math.min(progress.stats.maxHealth, state.health + res.heal);
-  }
-  sfx.upgrade();
-  state.choices = [];
-  if (progress.pending > 0) {
-    state.choices = progress.rollChoices();
-    ui.showLevelUp(progress.pendingLevels[0], state.choices, progress.ranks);
+function beginRemoteChoose(actor) {
+  if (actor.choosing) return;
+  actor.choosing = true;
+  actor.choices = actor.progress.rollChoices();
+}
+
+// Применяет выбор к герою (локальному или удалённому) и обновляет UI/таймеры.
+// Возвращает true, если выбор принят.
+function applyActorChoice(actor, id) {
+  if (!actor || !actor.choosing) return false;
+  const choices = actor.choices;
+  if (!choices || !choices.some((c) => c.id === id)) return false;
+  const prog = actor.progress;
+  const res = prog.choose(id);
+  if (!res) return false;
+  if (res.heal > 0) actor.health = Math.min(prog.stats.maxHealth, actor.health + res.heal);
+  if (actor.local) sfx.upgrade();
+  const coopActive = isCoopRunActive();
+  if (prog.pending > 0) {
+    const next = prog.rollChoices();
+    actor.choices = next;
+    if (actor.local) ui.showLevelUp(prog.pendingLevels[0], next, prog.ranks);
   } else {
-    ui.hideLevelUp();
-    state.mode = 'playing';
-    state.invuln = Math.max(state.invuln, 0.35);
-    state.fireTimer = Math.min(state.fireTimer, 0.15);
+    actor.choices = [];
+    actor.choosing = false;
+    if (actor.local) {
+      ui.hideLevelUp();
+      if (state.mode === 'levelup') state.mode = 'playing';
+      state.fireTimer = Math.min(state.fireTimer, 0.15);
+      state.invuln = Math.max(state.invuln, coopActive ? 3 : 0.35);
+    } else {
+      actor.invuln = Math.max(actor.invuln || 0, 3);
+    }
   }
-  syncHud();
+  if (actor.local) syncHud();
+  return true;
+}
+
+function chooseUpgrade(id) {
+  if (isClientView()) {
+    // Клиент не считает прогресс сам: он лишь отправляет хосту id выбранной
+    // карточки. После ответа хоста снапшот обновит pending/выборы/неуязвимость.
+    if (!state.choosing || !state.choices.some((c) => c.id === id)) return;
+    if (coopPickPending) return;
+    coopPickPending = true;
+    if (coop) coop.send({ t: 'pick', id });
+    ui.hideLevelUp();
+    return;
+  }
+  if (!state.choosing) return;
+  if (applyActorChoice(localActor, id)) state.choices = localActor.choices;
 }
 
 function start() {
@@ -500,6 +578,9 @@ function start() {
   clearShoroVisuals();
   shoro.reset();
   state.choices = [];
+  state.choosing = false;
+  coopPickPending = false;
+  coopClientChoiceKey = '';
   state.target = null;
   state.health = progress.stats.maxHealth;
   state.fireTimer = 0.15;
@@ -559,6 +640,7 @@ function endGame(win) {
 
 function togglePause() {
   if (isClientView()) return;
+  if (state.choosing) return;
   if (state.mode === 'playing') {
     state.mode = 'paused';
     ui.showPause(true);
@@ -598,7 +680,7 @@ ui.bind({
 
 // Клавиши 1–3 выбирают усиление на экране прокачки.
 window.addEventListener('keydown', (e) => {
-  if (state.mode !== 'levelup' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if ((state.mode !== 'levelup' && !state.choosing) || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
   const idx = '123'.indexOf(e.key);
   if (idx >= 0 && state.choices[idx]) {
     e.preventDefault();
@@ -613,27 +695,28 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function updatePlaying(dt) {
-  const stats = progress.stats;
-  state.invuln = Math.max(0, state.invuln - dt);
-
-  // Здоровье восстанавливается от усиления «Дем алуу».
-  if (stats.regen > 0 && state.health < stats.maxHealth) {
-    state.health = Math.min(stats.maxHealth, state.health + stats.regen * dt);
-  }
-
   updateShoro(dt);
 
   const actors = actorList();
   const heroPositions = [];
 
   for (const a of actors) {
+    const prog = a.progress;
+    const stats = prog.stats;
     const hp = a.api.root.position;
-    const mv = a.local ? input.moveVec() : a.input;
+
+    // Неуязвимость, регенерация и здоровье — теперь у каждого героя свои.
+    a.invuln = Math.max(0, (a.invuln || 0) - dt);
+    if (stats.regen > 0 && a.health < stats.maxHealth) {
+      a.health = Math.min(stats.maxHealth, a.health + stats.regen * dt);
+    }
+
+    // Выбирающий усиление герой стоит на месте (но мир и автострельба идут).
+    let mv = a.input;
+    if (a.choosing) mv = { x: 0, z: 0 };
     const moving = Math.hypot(mv.x, mv.z) > 0.08;
     const moveAngle = moving ? Math.atan2(mv.x, mv.z) : 0;
 
-    // Движение: WASD/стрелки или виртуальный стик у локального героя,
-    // вектор от клиента — у копий. Скорость одинаковая (усиления хоста).
     if (moving) {
       hp.x += mv.x * stats.speed * dt;
       hp.z += mv.z * stats.speed * dt;
@@ -654,7 +737,7 @@ function updatePlaying(dt) {
     }
     hp.y = heightAt(hp.x, hp.z);
 
-    // Автоцель у каждой копии своя: ближайший живой волк в радиусе stats.range.
+    // Автоцель у каждого героя своя: ближайший живой волк в радиусе его stats.range.
     let target = null;
     let bestD2 = stats.range * stats.range;
     for (const w of state.wolves) {
@@ -687,8 +770,8 @@ function updatePlaying(dt) {
     a.moving = moving;
     a.moveAngle = moveAngle;
 
-    // Автоматическая стрельба: у каждой копии свой таймер, но общие
-    // характеристики прогресса хоста. Бафф шоро проверяем по позиции копии.
+    // Автострельба: у каждого героя свой таймер и свои характеристики
+    // (урон, скорость стрелы, пробитие, кулдаун). Бафф шоро — по позиции копии.
     const inShoro = isShoroInRangeAt(hp);
     let fireTimer = a.fireTimer - dt * (inShoro ? RULES.shoro.fireRateMult : 1);
     if (target && fireTimer <= 0) {
@@ -713,11 +796,12 @@ function updatePlaying(dt) {
       }
     }
     a.fireTimer = fireTimer;
-    heroPositions.push({ x: hp.x, z: hp.z, slot: a.local ? 0 : a.slot });
+    heroPositions.push({ x: hp.x, z: hp.z, slot: a.local ? 0 : a.slot, r: stats.pickupRadius });
   }
 
-  // Волки охотятся на ближайшего из трёх героев. Урон по-прежнему общий:
-  // укус любого героя списывает здоровье из state.health.
+  // Волки охотятся на ближайшего героя и кусают именно его (lastBiteSlot).
+  // Урон списывается с личного здоровья цели, если она не выбирает усиление
+  // и у неё не идёт окно неуязвимости.
   const hp = heroPos();
   const ctx = {
     heroPos: hp,
@@ -729,11 +813,14 @@ function updatePlaying(dt) {
   for (let i = state.wolves.length - 1; i >= 0; i--) {
     const w = state.wolves[i];
     const ev = w.update(dt, ctx);
-    if (ev === 'hero' && state.invuln <= 0) {
-      state.health = Math.max(0, state.health - w.bitePower * stats.damageTaken);
-      state.invuln = RULES.hurtInvulnerability;
-      hurtFlash();
-      sfx.bite();
+    if (ev === 'hero') {
+      const slot = Number.isInteger(w.lastBiteSlot) ? w.lastBiteSlot : 0;
+      const victim = actorBySlot(slot);
+      if (victim && !victim.choosing && victim.invuln <= 0) {
+        victim.health = Math.max(0, victim.health - w.bitePower * victim.progress.stats.damageTaken);
+        victim.invuln = RULES.hurtInvulnerability;
+        if (victim.local) { hurtFlash(); sfx.bite(); }
+      }
     }
     if (w.state === 'dead') {
       w.dispose(scene);
@@ -743,7 +830,9 @@ function updatePlaying(dt) {
 
   arrows.update(dt, state.wolves, heightAt);
 
-  if (state.health <= 0) {
+  // Если пал любой из героев — забег окончен для всех (простая тестовая логика).
+  const fallen = actors.find((a) => a.health <= 0);
+  if (fallen) {
     syncHud();
     endGame(false);
     return;
@@ -755,10 +844,20 @@ function updatePlaying(dt) {
     if (state.mode !== 'playing') { syncHud(); return; }
   }
 
-  // Сбор «Мураса»: борсок летит к ближайшему герою и засчитывается его слоту.
-  orbs.update(dt, heroPositions, heightAt, stats.pickupRadius, collectMuras);
+  // Борсок летит к ближайшему герою и засчитывается его слоту. Радиус подбора
+  // у каждого свой (r в heroPositions).
+  orbs.update(dt, heroPositions, heightAt, progress.stats.pickupRadius, collectMuras);
+
+  // У каждого героя своя очередь усилений. В соло это пауза (mode='levelup'),
+  // в активном коопе — mode остаётся 'playing', а герой получает choosing=true.
+  for (const a of actors) {
+    if (a.progress.pending > 0 && !a.choosing) {
+      if (a.local) beginLocalChoose();
+      else beginRemoteChoose(a);
+    }
+  }
+
   syncHud();
-  if (progress.pending > 0) openLevelUp();
 
   // Камера хоста/соло-игрока следует за локальным Жолчу.
   tmpV.copy(hp).add(camOffset);
@@ -768,6 +867,7 @@ function updatePlaying(dt) {
   if (camera.position.y < minY) camera.position.y = minY;
   camera.lookAt(hp.x, hp.y + 3.1, hp.z);
 }
+
 // ---------- КООП-ТЕСТ: снапшоты хоста и клиентский рендер ----------
 // Формат намеренно компактный (массивы вместо повторяющихся ключей): 44 волка
 // и до 180 борсоков летят при 12 Гц. Это тестовый срез, не продакшн-протокол.
@@ -791,14 +891,19 @@ function snapWolfRow(w) {
 function captureCoopSnapshot() {
   coopSnapSeq += 1;
   const hp = heroPos();
-  const heroes = [[0,
-    +hp.x.toFixed(3), +hp.z.toFixed(3), +hero.aimAngle.toFixed(3),
-    localActor.moving ? 1 : 0, +localActor.moveAngle.toFixed(3)]];
-  for (const a of remoteActors.values()) {
+  const heroes = [];
+  const progs = [null, null, null];
+  for (const a of actorList()) {
+    const slot = a.local ? 0 : a.slot;
     const p = a.api.root.position;
-    heroes.push([a.slot,
+    const prog = a.progress;
+    const choices = a.choices || [];
+    heroes.push([slot,
       +p.x.toFixed(3), +p.z.toFixed(3), +a.api.aimAngle.toFixed(3),
-      a.moving ? 1 : 0, +a.moveAngle.toFixed(3)]);
+      a.moving ? 1 : 0, +a.moveAngle.toFixed(3),
+      +a.health.toFixed(1), +(a.invuln || 0).toFixed(2), a.choosing ? 1 : 0, +a.fireTimer.toFixed(3)]);
+    progs[slot] = [prog.level, prog.xp, prog.xpToNext, prog.pendingLevels.slice(),
+      { ...prog.ranks }, { ...prog.stats }, choices.map((c) => c.id)];
   }
   const span = shoro.setupSpan;
   let shoroTime = 0;
@@ -809,15 +914,10 @@ function captureCoopSnapshot() {
     shoroAuraVisible = true;
   } else if (shoro.state === 'leaving') shoroTime = RULES.shoro.setupTime * (shoro.remaining / span);
   return {
-    v: 1, seq: coopSnapSeq, mode: state.mode,
+    v: 2, seq: coopSnapSeq, mode: state.mode,
     flow: [flow.phase, flow.time, flow.waveIndex, flow.spawnTimer],
-    pr: {
-      lv: progress.level, xp: progress.xp, next: progress.xpToNext,
-      pend: progress.pendingLevels.slice(), ranks: { ...progress.ranks },
-      stats: { ...progress.stats },
-    },
+    pr: progs,
     st: {
-      hp: state.health, ft: state.fireTimer, inv: state.invuln,
       k: state.kills, m: state.muras, sk: state.strongKills,
       ws: state.waveSpawned, sh: state.shots, hi: state.hits,
       col: state.collected.slice(),
@@ -974,7 +1074,7 @@ function applyCoopMode(prevMode, s) {
 }
 
 function applyCoopSnapshot(s) {
-  if (!isClientView() || !s || s.v !== 1) return;
+  if (!isClientView() || !s || s.v !== 2) return;
   if (s.seq <= coopLastSnapSeq) return;
   coopLastSnapSeq = s.seq;
   coopLastHostMsg = performance.now();
@@ -994,16 +1094,28 @@ function applyCoopSnapshot(s) {
   flow.waveIndex = s.flow[2];
   flow.spawnTimer = s.flow[3];
 
-  progress.level = s.pr.lv;
-  progress.xp = s.pr.xp;
-  progress.xpToNext = s.pr.next;
-  progress.pendingLevels = s.pr.pend.slice();
-  progress.ranks = { ...s.pr.ranks };
-  progress.stats = { ...s.pr.stats };
+  // Клиент хранит только свою Progression (свой слот) — у остальных героев
+  // свои билды, они считаются на хосте и в клиентский HUD не попадают.
+  const meRow = s.h.find((r) => r[0] === localSlot) || null;
+  if (meRow) {
+    state.health = meRow[6];
+    state.invuln = meRow[7];
+    state.choosing = !!meRow[8];
+    state.fireTimer = meRow[9] ?? state.fireTimer;
+  }
+  const meProg = s.pr[localSlot] || null;
+  if (meProg) {
+    progress.level = meProg[0];
+    progress.xp = meProg[1];
+    progress.xpToNext = meProg[2];
+    progress.pendingLevels = meProg[3].slice();
+    progress.ranks = { ...meProg[4] };
+    progress.stats = { ...meProg[5] };
+    state.choices = (meProg[6] || []).map((id) => upgradeById(id)).filter(Boolean);
+  } else {
+    state.choices = [];
+  }
 
-  state.health = s.st.hp;
-  state.fireTimer = s.st.ft;
-  state.invuln = s.st.inv;
   state.kills = s.st.k;
   state.muras = s.st.m;
   state.strongKills = s.st.sk;
@@ -1012,7 +1124,6 @@ function applyCoopSnapshot(s) {
   state.hits = s.st.hi;
   state.collected = s.st.col.slice();
   state.target = null;
-  state.choices = [];
 
   // Герои: локальный — это наш `hero`, остальные — отдельные модели.
   const seen = new Set();
@@ -1057,6 +1168,30 @@ function applyCoopSnapshot(s) {
     coopLastWaveIndex = s.flow[2];
   }
   applyCoopMode(prevMode, s);
+  syncClientChoiceUI();
+}
+
+// Клиент показывает те же три карточки, что хост свернул для его слота.
+// Пока ждём подтверждения выбора (coopPickPending), не открываем старые
+// карточки повторно; после ответа хоста key изменится или choosing станет 0.
+function syncClientChoiceUI() {
+  if (!isClientView()) return;
+  const choosing = !!(state.choosing && state.choices.length);
+  if (choosing) {
+    const key = (progress.pendingLevels[0] ?? progress.level) + '|' + state.choices.map((c) => c.id).join(',');
+    if (coopPickPending) {
+      if (key === coopClientChoiceKey) return;
+      coopPickPending = false;
+    }
+    if (key !== coopClientChoiceKey) {
+      coopClientChoiceKey = key;
+      ui.showLevelUp(progress.pendingLevels[0] ?? progress.level, state.choices, progress.ranks);
+    }
+  } else if (coopClientChoiceKey || coopPickPending) {
+    coopPickPending = false;
+    coopClientChoiceKey = '';
+    ui.hideLevelUp();
+  }
 }
 
 function lerpNum(a, b, t) { return a + (b - a) * t; }
@@ -1227,7 +1362,17 @@ function becomeLocalAfterHostLost() {
   clearRemoteActors();
   clientWolfMap.clear();
   arrows.clear();
-  if (state.mode === 'levelup' || state.mode === 'paused') state.mode = 'playing';
+  const wasChoosing = !!(state.choosing && state.choices.length);
+  coopPickPending = false;
+  coopClientChoiceKey = '';
+  if (wasChoosing) {
+    // Клиент выбирал усиление, когда пропал хост: теперь он Solo-хост, и
+    // выбор снова становится локальной паузой с уже выданными карточками.
+    state.mode = 'levelup';
+    ui.showLevelUp(progress.pendingLevels[0] ?? progress.level, state.choices, progress.ranks);
+  } else if (state.mode === 'levelup' || state.mode === 'paused') {
+    state.mode = 'playing';
+  }
   if (state.mode === 'playing') {
     ui.showTitle(false);
     ui.hideEnd();
@@ -1240,10 +1385,10 @@ function becomeLocalAfterHostLost() {
   input.reset();
   coopNotice = 'Хост отключился — продолжаешь один';
   coopLastSnapSeq = -1;
-    coopSnapPrev = null;
-    coopSnapLatest = null;
-    coopRenderX = 0;
-    coopRenderZ = 0;
+  coopSnapPrev = null;
+  coopSnapLatest = null;
+  coopRenderX = 0;
+  coopRenderZ = 0;
   ui.showBanner(coopNotice, 2400);
   syncHud();
   updateCoopUI();
@@ -1257,10 +1402,12 @@ function onCoopEvent(ev) {
         coopLastHostMsg = performance.now();
         coopLastSnapSeq = -1;
         coopLastWaveIndex = 0;
-    coopSnapPrev = null;
-    coopSnapLatest = null;
-    coopRenderX = 0;
-    coopRenderZ = 0;
+        coopSnapPrev = null;
+        coopSnapLatest = null;
+        coopRenderX = 0;
+        coopRenderZ = 0;
+        coopPickPending = false;
+        coopClientChoiceKey = '';
         coopNotice = '';
       } else if (ev.role === 'host') {
         localSlot = 0;
@@ -1287,6 +1434,14 @@ function onCoopEvent(ev) {
       const m = ev.msg;
       if (!m || typeof m !== 'object') return;
       if (isNetHost()) {
+        if (m.t === 'pick') {
+          const a = remoteActors.get(ev.slot);
+          if (a) {
+            applyActorChoice(a, String(m.id));
+            updateCoopUI();
+          }
+          return;
+        }
         if (m.t === 'in') {
           const a = remoteActors.get(ev.slot);
           if (!a) return;
@@ -1334,9 +1489,11 @@ function startCoop() {
   if (coop.role === 'host' || coop.role === 'client' || coop.role === 'boot') return;
   coopNotice = '';
   localSlot = 0;
-        coopLastSnapSeq = -1;
-        coopLastWaveIndex = 0;
-        coopInputSeq = 0;
+  coopLastSnapSeq = -1;
+  coopLastWaveIndex = 0;
+  coopInputSeq = 0;
+  coopPickPending = false;
+  coopClientChoiceKey = '';
   coopSnapPrev = null;
   coopSnapLatest = null;
   startCoopTimers();
@@ -1395,6 +1552,7 @@ window.__NOOMAT__ = {
     collected: state.collected.slice(),
     coopSnapSeq,
     coopSnapBytes,
+    choosing: !!state.choosing,
     renderHeroX: +coopRenderX.toFixed(3),
     renderHeroZ: +coopRenderZ.toFixed(3),
   }),
@@ -1405,6 +1563,17 @@ window.__NOOMAT__ = {
     x: +a.api.root.position.x.toFixed(2),
     z: +a.api.root.position.z.toFixed(2),
     aim: +a.api.aimAngle.toFixed(2),
+  })),
+  getPlayers: () => actorList().map((a) => ({
+    slot: a.local ? 0 : a.slot,
+    level: a.progress.level,
+    xp: +a.progress.xp.toFixed(1),
+    upgrades: { ...a.progress.ranks },
+    health: +a.health.toFixed(1),
+    invuln: +(a.invuln || 0).toFixed(2),
+    choosing: !!a.choosing,
+    choices: (a.choices || []).map((c) => c.id),
+    pending: a.progress.pending,
   })),
   spawnOrb: (x, z, value = 1, kind = 'borsok') => (
     orbs.spawn(Number(x), Number(z), Number(value) || 1, kind === 'kurut' ? 'kurut' : 'borsok')
@@ -1435,8 +1604,20 @@ window.__NOOMAT__ = {
   addXp: (n) => {
     if (state.mode !== 'playing') return progress.pending;
     progress.addXp(Number(n) || 0);
-    if (progress.pending > 0) openLevelUp();
+    if (progress.pending > 0 && !state.choosing) beginLocalChoose();
     return progress.pending;
+  },
+  // Отладка: начислить опыт конкретному слоту (независимые билды).
+  addXpTo: (slot, n) => {
+    if (state.mode !== 'playing' && state.mode !== 'levelup') return 0;
+    const a = actorBySlot(Number(slot) || 0);
+    if (!a) return 0;
+    a.progress.addXp(Number(n) || 0);
+    if (a.progress.pending > 0 && !a.choosing) {
+      if (a.local) beginLocalChoose();
+      else beginRemoteChoose(a);
+    }
+    return a.progress.pending;
   },
   // Отладочные часы/урон для автотестов: перемотка волны или победы.
   setTime: (seconds) => {

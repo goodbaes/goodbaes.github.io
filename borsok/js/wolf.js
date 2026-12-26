@@ -220,6 +220,8 @@ export class Wolf {
         this.biteTimer = RULES.wolfBiteCooldown;
         this.lunge = 1;
         event = 'hero';
+        // Какой именно слот укушен: хост применяет урон к здоровью этого героя.
+        this.lastBiteSlot = Number.isInteger(target && target.slot) ? target.slot : 0;
       }
     }
 
