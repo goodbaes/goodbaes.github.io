@@ -17,7 +17,8 @@ import { CoopNet } from './js/coop-net.js';
 const params = new URLSearchParams(location.search);
 const AUTOSTART = params.get('autostart') === '1';
 const DEBUG = params.get('debug') === '1';
-const COOP_AUTO = params.get('coop') === '1';
+// Кооп включается сам при открытии страницы; ?coop=0 оставляет чистое соло.
+const COOP_DISABLED = params.get('coop') === '0';
 const COOP_ROOM = 'goodbaes-borsok-coop-v1' + (params.get('room')
   ? '-' + params.get('room').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)
   : '');
@@ -1282,29 +1283,22 @@ function updateTitleCamera(dt) {
 // ---------- КООП-ТЕСТ: сеть, события и интерфейс ----------
 function updateCoopUI() {
   const statusEl = document.getElementById('coop-status');
-  const btn = document.getElementById('btn-coop');
   const startBtn = document.getElementById('btn-start');
   const roster = document.getElementById('coop-roster');
   if (statusEl) {
     let status = '';
     if (coop) {
       switch (coop.role) {
-        case 'boot': status = 'Кооп-тест: ищем комнату…'; break;
-        case 'host': status = `Кооп-тест: ты хост, слот 0, игроков ${coop.connectedCount}/3 · ${state.mode === 'playing' ? 'рейд идёт' : 'можно начинать'}`; break;
-        case 'client': status = `Кооп-тест: ты клиент, слот ${coop.slot} · ${state.mode === 'playing' ? 'в рейде' : 'ждём старта хоста'}`; break;
-        case 'full': status = 'Кооп-тест: комната заполнена (3/3). Нажми ещё раз, чтобы попробовать снова, или играй соло.'; break;
-        case 'offline': status = 'Кооп-тест: сеть недоступна. Можно играть соло или попробовать снова.'; break;
+        case 'boot': status = 'Кооп: ищем открытую комнату…'; break;
+        case 'host': status = `Кооп: ты хост, слот 0, игроков ${coop.connectedCount}/3 · ${state.mode === 'playing' ? 'рейд идёт' : 'можно начинать'}`; break;
+        case 'client': status = `Кооп: ты клиент, слот ${coop.slot} · ${state.mode === 'playing' ? 'в рейде' : 'ждём старта хоста'}`; break;
+        case 'full': status = 'Кооп: комната заполнена (3/3) — можно играть соло.'; break;
+        case 'offline': status = 'Кооп: сеть недоступна — можно играть соло.'; break;
         case 'solo': status = coopNotice || 'Соло-режим'; break;
         default: break;
       }
     }
     if (statusEl.textContent !== status) statusEl.textContent = status;
-  }
-  if (btn) {
-    const active = !!(coop && (coop.role === 'host' || coop.role === 'client' || coop.role === 'boot'));
-    if (btn.disabled !== active) btn.disabled = active;
-    const label = active ? 'Кооп-тест · активен' : (coop && (coop.role === 'full' || coop.role === 'offline') ? 'Кооп-тест · попробовать снова' : 'Кооп-тест · до 3');
-    if (btn.textContent !== label) btn.textContent = label;
   }
   if (startBtn) {
     const disabled = isClientView();
@@ -1747,18 +1741,11 @@ function frame(now) {
   renderer.render(scene, camera);
 }
 
-const btnCoop = document.getElementById('btn-coop');
-if (btnCoop) {
-  btnCoop.addEventListener('click', () => {
-    ensureAudio();
-    startCoop();
-  });
-}
 startCoopTimers();
 updateCoopUI();
 
 hero.root.position.set(0, heightAt(0, 7), 7);
 hero.setAim(Math.PI);
 if (AUTOSTART) start();
-if (COOP_AUTO) startCoop();
+if (!COOP_DISABLED) startCoop();
 requestAnimationFrame(frame);
