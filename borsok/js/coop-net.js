@@ -56,7 +56,15 @@ export class CoopNet {
   // локальным хостом (без общей комнаты — остальные клиенты делают то же).
   loseHost() {
     if (this.role !== 'client' && this.role !== 'boot') return;
+    const wasClient = this.role === 'client';
     this.cleanup();
+    if (!wasClient) {
+      // Не смогли даже войти в чужую комнату — это не потеря хоста, а
+      // неудачная попытка. main.js решит, пробовать ли следующий слот.
+      this.slot = null;
+      this.setRole('offline');
+      return;
+    }
     this.slot = 0;
     this.setRole('solo', 0);
     this.emit('host-lost');
@@ -69,9 +77,10 @@ export class CoopNet {
     this.setRole('solo', 0);
   }
 
-  start() {
+  start(roomId = this.roomId) {
     if (this.role === 'host' || this.role === 'client' || this.role === 'boot') return;
     this.cleanup();
+    this.roomId = roomId;
     this.slot = null;
     if (typeof globalThis.Peer !== 'function') { this.setRole('offline'); return; }
     this._claimTries = 0;

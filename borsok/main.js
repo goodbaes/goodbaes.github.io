@@ -19,9 +19,15 @@ const AUTOSTART = params.get('autostart') === '1';
 const DEBUG = params.get('debug') === '1';
 // Кооп включается сам при открытии страницы; ?coop=0 оставляет чистое соло.
 const COOP_DISABLED = params.get('coop') === '0';
-const COOP_ROOM = 'goodbaes-borsok-coop-v1' + (params.get('room')
+// Пул открытых комнат: первый гость занимает комнату 0 и сразу играет,
+// следующие идут по порядку и подключаются к уже идущей комнате со свободным
+// слотом; заполненную комнату пропускают. Если все заняты — новый хост
+// занимает следующую (или играет соло, когда пул исчерпан).
+const COOP_ROOM_PREFIX = 'goodbaes-borsok-coop-v1' + (params.get('room')
   ? '-' + params.get('room').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)
   : '');
+const COOP_ROOM_COUNT = 16;
+const coopRoomId = (index) => `${COOP_ROOM_PREFIX}-${index}`;
 
 const canvas = document.getElementById('game');
 const ui = new UI();
@@ -115,6 +121,7 @@ const state = {
 // только шлёт вектор движения и рисует снапшоты. Если хост исчез, клиент
 // отделяется и продолжает уже как самостоятельный локальный хост.
 let coop = null;
+let coopRoomIndex = 0;
 let localSlot = 0; // 0 — хост/соло; 1..2 — слот клиента, пока он смотрит мир хоста
 const remoteActors = new Map(); // slot -> { slot, api, input, fireTimer, target, moving, moveAngle }
 const clientWolfMap = new Map(); // host wolf id -> локальный Wolf-объект для отрисовки
@@ -1386,6 +1393,7 @@ function becomeLocalAfterHostLost() {
   ui.showBanner(coopNotice, 2400);
   syncHud();
   updateCoopUI();
+  if (state.mode === 'title') start(); // хост исчез до старта — сразу соло
 }
 
 function onCoopEvent(ev) {
@@ -1407,6 +1415,21 @@ function onCoopEvent(ev) {
         localSlot = 0;
         coopLastSnapSeq = -1;
         coopNotice = '';
+        // Первый в комнате не ждёт кнопки и не собирает пати: сразу в бой.
+        // Подключившиеся позже клиенты автоматически входят в этот же забег.
+        if (state.mode === 'title') start();
+      } else if (ev.role === 'full') {
+        // Комната заполнена — идём к следующей открытой комнате пула.
+        if (coopRoomIndex + 1 < COOP_ROOM_COUNT) {
+          coopRoomIndex += 1;
+          coop.start(coopRoomId(coopRoomIndex));
+          return;
+        }
+        // Все комнаты пула заняты — можно сразу играть соло.
+        if (state.mode === 'title') start();
+      } else if (ev.role === 'offline') {
+        // Сеть недоступна: не держим игрока на титуле, запускаем соло.
+        if (state.mode === 'title') start();
       }
       updateCoopUI();
       break;
@@ -1478,9 +1501,10 @@ function onCoopEvent(ev) {
 
 function startCoop() {
   if (!coop) {
-    coop = new CoopNet({ roomId: COOP_ROOM, maxPlayers: 3, onEvent: onCoopEvent });
+    coop = new CoopNet({ roomId: coopRoomId(coopRoomIndex), maxPlayers: 3, onEvent: onCoopEvent });
   }
   if (coop.role === 'host' || coop.role === 'client' || coop.role === 'boot') return;
+  coopRoomIndex = 0;
   coopNotice = '';
   localSlot = 0;
   coopLastSnapSeq = -1;
@@ -1491,7 +1515,7 @@ function startCoop() {
   coopSnapPrev = null;
   coopSnapLatest = null;
   startCoopTimers();
-  coop.start();
+  coop.start(coopRoomId(coopRoomIndex));
   updateCoopUI();
 }
 
@@ -1546,6 +1570,7 @@ window.__NOOMAT__ = {
     collected: state.collected.slice(),
     coopSnapSeq,
     coopSnapBytes,
+    coopRoom: coop ? coop.roomId : null,
     choosing: !!state.choosing,
     renderHeroX: +coopRenderX.toFixed(3),
     renderHeroZ: +coopRenderZ.toFixed(3),
@@ -1747,5 +1772,9 @@ updateCoopUI();
 hero.root.position.set(0, heightAt(0, 7), 7);
 hero.setAim(Math.PI);
 if (AUTOSTART) start();
-if (!COOP_DISABLED) startCoop();
+if (COOP_DISABLED) {
+  if (state.mode === 'title') start();
+} else {
+  startCoop();
+}
 requestAnimationFrame(frame);
