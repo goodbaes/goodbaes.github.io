@@ -19,15 +19,13 @@ const AUTOSTART = params.get('autostart') === '1';
 const DEBUG = params.get('debug') === '1';
 // Кооп включается сам при открытии страницы; ?coop=0 оставляет чистое соло.
 const COOP_DISABLED = params.get('coop') === '0';
-// Пул открытых комнат: первый гость занимает комнату 0 и сразу играет,
-// следующие идут по порядку и подключаются к уже идущей комнате со свободным
-// слотом; заполненную комнату пропускают. Если все заняты — новый хост
-// занимает следующую (или играет соло, когда пул исчерпан).
-const COOP_ROOM_PREFIX = 'goodbaes-borsok-coop-v1' + (params.get('room')
+// Статический ID оригинального хоста. Он же комната 0 и «ресепшн»: ведёт
+// таблицу динамических комнат, выдаёт новым хостам UUID и перенаправляет
+// игроков. Если оригинал не отвечает, новый посетитель пытается занять этот
+// ID и стать новым оригиналом (гонку выигрывает тот, кто успел первым).
+const COOP_ORIGIN = 'goodbaes-borsok-coop-v2' + (params.get('room')
   ? '-' + params.get('room').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)
   : '');
-const COOP_ROOM_COUNT = 16;
-const coopRoomId = (index) => `${COOP_ROOM_PREFIX}-${index}`;
 
 const canvas = document.getElementById('game');
 const ui = new UI();
@@ -121,7 +119,6 @@ const state = {
 // только шлёт вектор движения и рисует снапшоты. Если хост исчез, клиент
 // отделяется и продолжает уже как самостоятельный локальный хост.
 let coop = null;
-let coopRoomIndex = 0;
 let localSlot = 0; // 0 — хост/соло; 1..2 — слот клиента, пока он смотрит мир хоста
 const remoteActors = new Map(); // slot -> { slot, api, input, fireTimer, target, moving, moveAngle }
 const clientWolfMap = new Map(); // host wolf id -> локальный Wolf-объект для отрисовки
@@ -152,7 +149,7 @@ function isClientView() {
 }
 
 function isNetHost() {
-  return !!(coop && coop.role === 'host');
+  return !!(coop && (coop.role === 'host' || coop.role === 'origin'));
 }
 
 function spawnPointForSlot(slot) {
@@ -504,7 +501,7 @@ function collectMuras(value, slot) {
 // неуязвимости. У каждого слота своя Progression и свои три карточки.
 function isCoopRunActive() {
   if (!coop) return false;
-  if (coop.role === 'host') return coop.conns.size > 0;
+  if (coop.role === 'host' || coop.role === 'origin') return coop.conns.size > 0;
   return coop.role === 'client';
 }
 
@@ -1296,10 +1293,10 @@ function updateCoopUI() {
     let status = '';
     if (coop) {
       switch (coop.role) {
-        case 'boot': status = 'Кооп: ищем открытую комнату…'; break;
-        case 'host': status = `Кооп: ты хост, слот 0, игроков ${coop.connectedCount}/3 · ${state.mode === 'playing' ? 'рейд идёт' : 'можно начинать'}`; break;
+        case 'boot': status = 'Кооп: подключаемся…'; break;
+        case 'origin': status = `Кооп: ты оригинальный хост · ${coop.connectedCount}/3 · ${state.mode === 'playing' ? 'рейд идёт' : 'можно начинать'}`; break;
+        case 'host': status = `Кооп: ты хост комнаты · ${coop.connectedCount}/3 · ${state.mode === 'playing' ? 'рейд идёт' : 'можно начинать'}`; break;
         case 'client': status = `Кооп: ты клиент, слот ${coop.slot} · ${state.mode === 'playing' ? 'в рейде' : 'ждём старта хоста'}`; break;
-        case 'full': status = 'Кооп: комната заполнена (3/3) — можно играть соло.'; break;
         case 'offline': status = 'Кооп: сеть недоступна — можно играть соло.'; break;
         case 'solo': status = coopNotice || 'Соло-режим'; break;
         default: break;
@@ -1316,7 +1313,10 @@ function updateCoopUI() {
     let show = false;
     let text = '';
     if (coop && (state.mode === 'playing' || state.mode === 'levelup' || state.mode === 'paused')) {
-      if (coop.role === 'host') {
+      if (coop.role === 'origin') {
+        show = true;
+        text = `КООП · оригинальный хост, слот 0 · ${coop.connectedCount}/3 · мурас: 0:${c[0] || 0} 1:${c[1] || 0} 2:${c[2] || 0}`;
+      } else if (coop.role === 'host') {
         show = true;
         text = `КООП · хост, слот 0 · ${coop.connectedCount}/3 · мурас: 0:${c[0] || 0} 1:${c[1] || 0} 2:${c[2] || 0}`;
       } else if (coop.role === 'client') {
@@ -1324,7 +1324,7 @@ function updateCoopUI() {
         text = `КООП · ты слот ${coop.slot} · мурас: 0:${c[0] || 0} 1:${c[1] || 0} 2:${c[2] || 0}`;
       } else if (coop.role === 'solo') {
         show = true;
-        text = `СОЛО · после отключения хоста · мурас: 0:${c[0] || 0}`;
+        text = `СОЛО · отдельный забег · мурас: 0:${c[0] || 0}`;
       }
     }
     roster.classList.toggle('hidden', !show);
@@ -1338,7 +1338,7 @@ function startCoopTimers() {
   // Heartbeat идёт по таймеру, а не по requestAnimationFrame: фоновая вкладка
   // хоста не должна считаться мёртвой, пока жива. Мир в фоне просто замирает.
   setInterval(() => {
-    if (coop && coop.role === 'host') coop.broadcast({ t: 'hb' });
+    if (coop && (coop.role === 'host' || coop.role === 'origin')) coop.broadcast({ t: 'hb' });
   }, 500);
   setInterval(() => {
     if (coop && coop.role === 'client' && performance.now() - coopLastHostMsg > 6500) coop.loseHost();
@@ -1411,21 +1411,16 @@ function onCoopEvent(ev) {
         coopPickPending = false;
         coopClientChoiceKey = '';
         coopNotice = '';
-      } else if (ev.role === 'host') {
+      } else if (ev.role === 'origin' || ev.role === 'host') {
         localSlot = 0;
         coopLastSnapSeq = -1;
         coopNotice = '';
-        // Первый в комнате не ждёт кнопки и не собирает пати: сразу в бой.
-        // Подключившиеся позже клиенты автоматически входят в этот же забег.
+        // Хост не ждёт кнопки и не собирает пати: сразу в бой. Оригинальный
+        // хост вдобавок ведёт таблицу комнат; новый хост получил UUID от него.
         if (state.mode === 'title') start();
-      } else if (ev.role === 'full') {
-        // Комната заполнена — идём к следующей открытой комнате пула.
-        if (coopRoomIndex + 1 < COOP_ROOM_COUNT) {
-          coopRoomIndex += 1;
-          coop.start(coopRoomId(coopRoomIndex));
-          return;
-        }
-        // Все комнаты пула заняты — можно сразу играть соло.
+      } else if (ev.role === 'solo') {
+        // Проиграл гонку за статический ID (или остался без комнаты) — сразу соло.
+        coopNotice = 'Соло-режим';
         if (state.mode === 'title') start();
       } else if (ev.role === 'offline') {
         // Сеть недоступна: не держим игрока на титуле, запускаем соло.
@@ -1501,10 +1496,9 @@ function onCoopEvent(ev) {
 
 function startCoop() {
   if (!coop) {
-    coop = new CoopNet({ roomId: coopRoomId(coopRoomIndex), maxPlayers: 3, onEvent: onCoopEvent });
+    coop = new CoopNet({ originId: COOP_ORIGIN, maxPlayers: 3, onEvent: onCoopEvent });
   }
-  if (coop.role === 'host' || coop.role === 'client' || coop.role === 'boot') return;
-  coopRoomIndex = 0;
+  if (coop.role === 'origin' || coop.role === 'host' || coop.role === 'client' || coop.role === 'boot') return;
   coopNotice = '';
   localSlot = 0;
   coopLastSnapSeq = -1;
@@ -1515,7 +1509,7 @@ function startCoop() {
   coopSnapPrev = null;
   coopSnapLatest = null;
   startCoopTimers();
-  coop.start(coopRoomId(coopRoomIndex));
+  coop.start();
   updateCoopUI();
 }
 
