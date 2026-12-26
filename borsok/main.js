@@ -123,6 +123,7 @@ let coopLastHostMsg = 0;
 let coopLastSnapSeq = -1;
 let coopLastWaveIndex = 0;
 let coopInputAcc = 0;
+let coopInputSeq = 0;
 // Снапшоты приходят ~12 Гц. Клиент рисует их чуть в прошлом (100 мс) и
 // интерполирует позиции между двумя последними снимками по времени их
 // получения (performance.now, а не игровым часам) — тогда шаг не зависит от
@@ -162,6 +163,7 @@ function resetRemoteActor(actor) {
   actor.target = null;
   actor.moving = false;
   actor.moveAngle = 0;
+  actor.lastInputSeq = -1;
 }
 
 function ensureRemoteActor(slot, fresh = false) {
@@ -177,6 +179,7 @@ function ensureRemoteActor(slot, fresh = false) {
       target: null,
       moving: false,
       moveAngle: 0,
+      lastInputSeq: -1,
     };
     remoteActors.set(slot, actor);
     resetRemoteActor(actor);
@@ -1094,7 +1097,7 @@ function updateClientFrame(dt) {
   if (coopInputAcc >= 1 / 20) {
     coopInputAcc = 0;
     const mv = input.moveVec();
-    if (coop) coop.send({ t: 'in', x: +mv.x.toFixed(3), z: +mv.z.toFixed(3) });
+    if (coop) coop.send({ t: 'in', x: +mv.x.toFixed(3), z: +mv.z.toFixed(3), seq: ++coopInputSeq });
   }
   // Стрелы — только визуал: коллизии считает хост, здесь пустой список волков.
   arrows.update(dt, [], heightAt);
@@ -1289,6 +1292,11 @@ function onCoopEvent(ev) {
           if (!a) return;
           const x = Number(m.x);
           const z = Number(m.z);
+          const seq = Number(m.seq);
+          if (Number.isFinite(seq)) {
+            if (seq <= a.lastInputSeq) return;
+            a.lastInputSeq = seq;
+          }
           if (Number.isFinite(x) && Number.isFinite(z)) {
             a.input.x = Math.max(-1, Math.min(1, x));
             a.input.z = Math.max(-1, Math.min(1, z));
@@ -1326,8 +1334,9 @@ function startCoop() {
   if (coop.role === 'host' || coop.role === 'client' || coop.role === 'boot') return;
   coopNotice = '';
   localSlot = 0;
-  coopLastSnapSeq = -1;
-  coopLastWaveIndex = 0;
+        coopLastSnapSeq = -1;
+        coopLastWaveIndex = 0;
+        coopInputSeq = 0;
   coopSnapPrev = null;
   coopSnapLatest = null;
   startCoopTimers();

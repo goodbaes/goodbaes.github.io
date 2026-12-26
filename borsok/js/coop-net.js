@@ -162,9 +162,14 @@ export class CoopNet {
     this.peer = p;
     let conn = null;
     let welcomed = false;
+    const backlog = [];
     p.on('open', () => {
       if (gen !== this._gen) return;
-      try { conn = p.connect(this.roomId, { reliable: true }); }
+      // Быстрый канал: неупорядоченная доставка (ordered:false у DataChannel).
+      // Для мини-игры свежий снапшот важнее строгого порядка: старые снимки
+      // отбрасываются по seq, ввод — по своему seq. Потери SCTP всё ещё
+      // ретранслирует (это не maxRetransmits:0), но нет HOL-блокировки.
+      try { conn = p.connect(this.roomId, { reliable: false }); }
       catch (err) { this.loseHost(); return; }
       this.hostConn = conn;
       this._joinTimer = setTimeout(() => { if (gen === this._gen && !welcomed) this.loseHost(); }, 9000);
@@ -179,9 +184,14 @@ export class CoopNet {
             welcomed = true;
             if (this._joinTimer) { clearTimeout(this._joinTimer); this._joinTimer = null; }
             this.setRole('client', d.slot | 0);
+            // Неупорядоченный канал: первый снапшот/heartbeat мог прийти
+            // раньше wel. Не теряем их — обрабатываем после приветствия.
+            for (const buffered of backlog.splice(0)) this.emit('message', { slot: this.slot, msg: buffered });
           } else if (d.t === 'reject') {
             this.cleanup();
             this.setRole('full');
+          } else if (backlog.length < 64) {
+            backlog.push(d);
           }
           return;
         }
